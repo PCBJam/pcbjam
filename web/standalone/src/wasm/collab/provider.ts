@@ -210,10 +210,19 @@ async function hocuspocusProvider(
  * state — the sheet manager's warm pool. Other providers ignore it and stay
  * fully synced, a harmless superset.
  */
+/**
+ * Whether this room's provider guards an HTTP preload (selfhost 0004 part 1):
+ * only the gateway facade checks the room's SyncStep1 against it. Every other
+ * provider would merge a preload from a replaced history, so it gets none.
+ */
+export function preloadSupported(config: ProviderConfig, room: string): boolean {
+  return config.kind === "partykit" && parseCollabRoomId(room) !== null;
+}
+
 export async function connectProvider(
   doc: Y.Doc,
   config: ProviderConfig,
-  opts: { room: string; passive?: boolean; passiveSync?: boolean },
+  opts: { room: string; passive?: boolean; passiveSync?: boolean; preloadSv?: Uint8Array },
 ): Promise<YjsProvider> {
   switch (config.kind) {
     case "broadcastchannel":
@@ -239,6 +248,7 @@ export async function connectProvider(
           token: config.params?.token,
           passive: opts.passive,
           passiveSync: opts.passiveSync,
+          ...(opts.preloadSv ? { preloadSv: opts.preloadSv } : {}),
         });
       }
       return partyKitProvider(doc, requireEndpoint(config), opts.room, config.params);

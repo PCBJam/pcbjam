@@ -23,7 +23,8 @@ import {
 } from "y-protocols/awareness";
 import * as syncProtocol from "y-protocols/sync";
 import { SYNC_BUILD_PARAM, noteSyncSocketClose, syncBuildParam, syncHeld, whenSyncAllowed } from "@/lib/sync-site-hooks";
-import type * as Y from "yjs";
+import * as Y from "yjs";
+import { CollabPreloadMismatchError } from "./preload-error";
 import {
   type GatewayClientMsg,
   type GatewayFileChange,
@@ -456,6 +457,16 @@ export interface GatewayFacadeOpts {
    * participant. Ignored for active/presence/hint channels.
    */
   passiveSync?: boolean;
+  /** selfhost 0004 part 1: the state vector of an HTTP preload already in
+   *  `doc`. Every server SyncStep1 must cover it, else the facade dies with
+   *  {@link CollabPreloadMismatchError} before answering. */
+  preloadSv?: Uint8Array;
+}
+
+/** Whether a server state vector holds every clock of `preload`. */
+export function svCovers(server: Map<number, number>, preload: Map<number, number>): boolean {
+  for (const [client, clock] of preload) if ((server.get(client) ?? 0) < clock) return false;
+  return true;
 }
 
 /**
@@ -470,7 +481,8 @@ export class GatewayDocFacade implements YjsProvider {
   private mode: GatewaySubMode;
   private readonly passiveSync: boolean;
   private readonly gen: number | undefined;
-  private dead: CollabSubRejectedError | null = null;
+  private dead: CollabSubRejectedError | CollabPreloadMismatchError | null = null;
+  private readonly preloadSv: Map<number, number> | null;
   private destroyed = false;
   /** A doc frame was past the worker's message limit: this doc's sync frames stop. */
   private tooLarge = false;
@@ -509,6 +521,7 @@ export class GatewayDocFacade implements YjsProvider {
     // tombstones handle departures; renewals would only wake DOs.
     this.awareness = createGatewayAwareness(doc);
     this.gen = opts.gen;
+    this.preloadSv = opts.preloadSv ? Y.decodeStateVector(opts.preloadSv) : null;
     this.conn = acquireConnection(
       opts.endpoint,
       opts.scopeId,
@@ -746,7 +759,8 @@ export class GatewayDocFacade implements YjsProvider {
     const decoder = decoding.createDecoder(frame.slice());
     const type = decoding.readVarUint(decoder);
     if (type === MESSAGE_SYNC) {
-      if (this.isPresence) return;
+      if (this.isPresence || this.dead) return;
+      if (this.preloadSv && this.preloadMismatch(frame)) return;
       const encoder = encoding.createEncoder();
       encoding.writeVarUint(encoder, MESSAGE_SYNC);
       const messageType = syncProtocol.readSyncMessage(
@@ -780,6 +794,23 @@ export class GatewayDocFacade implements YjsProvider {
   }
 
   // --- internals ------------------------------------------------------------
+
+  /** A server SyncStep1 that does not cover the preload: die before
+   *  y-protocols answers it with our (foreign) history. */
+  private preloadMismatch(frame: Uint8Array): boolean {
+    const d = decoding.createDecoder(frame.slice());
+    decoding.readVarUint(d); // MESSAGE_SYNC
+    if (decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1) return false;
+    const server = Y.decodeStateVector(decoding.readVarUint8Array(d));
+    if (svCovers(server, this.preloadSv!)) return false;
+    this.dead = new CollabPreloadMismatchError(this.docPath);
+    cwarn(`[gateway] ${this.dead.message}`);
+    for (const w of this.syncWaiters.splice(0)) w.reject(this.dead);
+    for (const w of this.subWaiters.splice(0)) w.reject(this.dead);
+    // A live editor cannot keep this doc either: same path as a reset.
+    for (const cb of this.resetCbs) cb();
+    return true;
+  }
 
   private send(frame: Uint8Array): void {
     // The worker closes a socket that sends past its message limit, and every reconnect
@@ -830,6 +861,9 @@ export class GatewayDocFacade implements YjsProvider {
 
   private readonly onDocUpdate = (update: Uint8Array, origin: unknown): void => {
     if (origin === this) return; // our own readSyncMessage apply
+    // A preload mismatch (selfhost 0004): nothing from this doc may reach
+    // the room any more — it holds another history.
+    if (this.dead instanceof CollabPreloadMismatchError) return;
     if (this.mode === "passive") {
       // A local write into a passive doc (activate-before-write slipped) —
       // auto-activate so the edit is neither dropped nor pushed unsynced.

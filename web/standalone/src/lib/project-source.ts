@@ -9,6 +9,7 @@ import {
   PROJECT_FILE_SOURCE_EDITOR_SAVE,
   PROJECT_FILE_SOURCE_HEADER,
   YDOC_CONTENT_TYPE,
+  YDOC_PRELOAD_HEADER,
   sidecarKind,
   sidecarUpdateToFile,
   ydocUpdateToKicadDoc,
@@ -82,6 +83,13 @@ export interface ProjectSource {
     meta?: ProjectFile,
     opts?: FetchFileOptions,
   ): Promise<Uint8Array>;
+  /**
+   * selfhost 0004 part 1: the doc room's state to apply before subscribing
+   * (gzip over HTTP instead of the socket). Null = none (no state, the
+   * backend predates it, or any error): connect without a preload. Only the
+   * backend source has it.
+   */
+  fetchDocPreload?(slug: string, relPath: string): Promise<Uint8Array | null>;
   /**
    * Present only on writable sources; absent ⇒ read-only (download on save).
    * The outcome is the save lane's contract (findings D-1/D-2): only
@@ -216,6 +224,20 @@ function remoteProjectSource(): ProjectSource {
       }
       void pruneProjectFileCache(fileCacheProjectKey(res.body.project.id), valid);
       return res.body;
+    },
+    async fetchDocPreload(slug, relPath) {
+      try {
+        const res = await fetch(fileUrl(slug, relPath), {
+          credentials: "include",
+          headers: { accept: YDOC_CONTENT_TYPE, [YDOC_PRELOAD_HEADER]: "1" },
+        });
+        // 204 (no state) and a backend that answers with text both mean "none".
+        if (res.status !== 200 || !isYdocResponse(res)) return null;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        return bytes.byteLength > 2 ? bytes : null;
+      } catch {
+        return null;
+      }
     },
     async fetchFileBytes(slug, relPath, meta, opts) {
       const adopt = opts?.adoptAsBase !== false;

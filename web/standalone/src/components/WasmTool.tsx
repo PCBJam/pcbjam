@@ -141,7 +141,7 @@ import { useTabCensus } from "@/recovery/useTabCensus";
 import { isFirefox, type EditorTabInfo } from "@/recovery/tab-census";
 import { MemoryExhaustedDialog } from "@/recovery/MemoryExhaustedDialog";
 import type { SourceDescriptor } from "@/lib/project-source-shared";
-import { fetchFileBytes } from "@/lib/api";
+import { fetchDocPreload, fetchFileBytes } from "@/lib/api";
 import { SourceChip } from "@/components/SourceChip";
 import { isMobileMode } from "@/lib/mobile-mode";
 import {
@@ -1477,6 +1477,8 @@ export function WasmTool({
               projectId,
               targetPath,
               signal: presyncAbort.signal,
+              // selfhost 0004 part 1: the room's state over HTTP first.
+              ...(targetPath ? { preload: () => fetchDocPreload(slug, targetPath) } : {}),
               log: append,
             });
           } catch (error) {

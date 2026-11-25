@@ -75,19 +75,39 @@ export async function maybeConnectDocSession(
     targetPath?: string;
     /** Unmount abort — cancels the connect and destroys partials (C-1/C-3). */
     signal?: AbortSignal;
+    /** selfhost 0004 part 1: fetch the room's state over HTTP (gzip) first,
+     *  so the socket only carries the diff. Null = no preload. */
+    preload?: () => Promise<Uint8Array | null>;
     log: (m: string) => void;
   },
 ): Promise<{ session?: KicadDocSession; targetBytes?: Uint8Array }> {
   if (opts.docSource !== "ydoc") return {};
   if (!opts.targetPath || !COLLAB_TOOLS.has(opts.tool)) return {};
 
-  const { connectKicadDoc } = await import("@/wasm/collab");
+  const { connectKicadDoc, CollabPreloadMismatchError } = await import("@/wasm/collab");
   const room = collabRoomId(opts.scopeId, opts.projectId, opts.targetPath, copySegment());
-  const session = await connectKicadDoc({
-    provider: yjsProviderConfig(),
-    room,
-    signal: opts.signal,
-  });
+  const t0 = performance.now();
+  const preload = opts.preload ? await opts.preload() : null;
+  if (preload) {
+    opts.log(`[ydoc] preloaded ${room} over HTTP: ${preload.byteLength} B in ${Math.round(performance.now() - t0)} ms`);
+  }
+  const connect = (withPreload: boolean) =>
+    connectKicadDoc({
+      provider: yjsProviderConfig(),
+      room,
+      signal: opts.signal,
+      ...(withPreload && preload ? { preload } : {}),
+    });
+  let session: KicadDocSession;
+  try {
+    session = await connect(true);
+  } catch (err) {
+    // The room's history was replaced after our preload (a compaction on
+    // load): its state can't be merged. Start over the classic way.
+    if (!(preload && err instanceof CollabPreloadMismatchError)) throw err;
+    opts.log(`[ydoc] ${room}: preload belongs to a replaced history - reconnecting without it`);
+    session = await connect(false);
+  }
 
   // Use the full doc state (meta + layout + items), NOT just item count: a
   // populated drawing sheet (pl_editor `.kicad_wks`) has zero uuid items, so an

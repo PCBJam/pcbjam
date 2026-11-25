@@ -4,13 +4,14 @@ import * as Y from "yjs";
 // Exercise connectKicadDoc's deadline/abort/partial-cleanup (findings C-1/C-3)
 // and attachKicadCollab's seed-throw teardown (C-2) against mocked
 // collaborators — no sockets, no wasm.
-const { connectProvider, bindKicadCollab, moduleItemsBridge } = vi.hoisted(() => ({
+const { connectProvider, preloadSupported, bindKicadCollab, moduleItemsBridge } = vi.hoisted(() => ({
   connectProvider: vi.fn(),
+  preloadSupported: vi.fn(),
   bindKicadCollab: vi.fn(),
   moduleItemsBridge: vi.fn(),
 }));
 
-vi.mock("./provider", () => ({ connectProvider }));
+vi.mock("./provider", () => ({ connectProvider, preloadSupported }));
 vi.mock("./kicad-binding", () => ({
   bindKicadCollab,
   moduleItemsBridge,
@@ -42,6 +43,7 @@ function makeProvider(opts?: { neverSync?: boolean }): FakeProvider {
 beforeEach(() => {
   vi.useFakeTimers();
   connectProvider.mockReset();
+  preloadSupported.mockReset();
   bindKicadCollab.mockReset();
   moduleItemsBridge.mockReset();
   moduleItemsBridge.mockReturnValue({});
@@ -49,6 +51,45 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("connectKicadDoc — HTTP preload (selfhost 0004)", () => {
+  const preloadOf = () => {
+    const d = new Y.Doc();
+    d.getMap("m").set("k", "v");
+    const u = Y.encodeStateAsUpdate(d);
+    return { u, sv: Y.encodeStateVector(d) };
+  };
+
+  it("applies the preload before subscribing and hands its state vector to the provider", async () => {
+    preloadSupported.mockReturnValue(true);
+    connectProvider.mockResolvedValue(makeProvider());
+    const { u, sv } = preloadOf();
+    const session = await connectKicadDoc({ provider: { kind: "partykit" } as never, room: "r", preload: u });
+    expect(session.doc.getMap("m").get("k")).toBe("v");
+    expect(connectProvider.mock.calls[0]![2]).toMatchObject({ preloadSv: sv });
+  });
+
+  it("ignores the preload for a provider that can't guard it", async () => {
+    preloadSupported.mockReturnValue(false);
+    connectProvider.mockResolvedValue(makeProvider());
+    const session = await connectKicadDoc({ provider: { kind: "broadcastchannel" } as never, room: "r", preload: preloadOf().u });
+    expect(session.doc.getMap("m").size).toBe(0);
+    expect(connectProvider.mock.calls[0]![2]).not.toHaveProperty("preloadSv");
+  });
+
+  it("an undecodable preload connects clean instead of failing", async () => {
+    preloadSupported.mockReturnValue(true);
+    connectProvider.mockResolvedValue(makeProvider());
+    const session = await connectKicadDoc({
+      provider: { kind: "partykit" } as never,
+      room: "r",
+      preload: new Uint8Array([255, 255, 255]),
+    });
+    expect(session.doc.getMap("m").size).toBe(0);
+    expect(connectProvider).toHaveBeenCalledTimes(1);
+    expect(connectProvider.mock.calls[0]![2]).not.toHaveProperty("preloadSv");
+  });
 });
 
 describe("connectKicadDoc — deadline + cancellation cover the whole path (C-3)", () => {

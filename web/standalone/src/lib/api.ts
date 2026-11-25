@@ -132,6 +132,12 @@ export function fetchFileBytes(
   return projectSource().fetchFileBytes(slug, relPath, meta, opts);
 }
 
+/** selfhost 0004 part 1: the doc room's state to preload, or null (see
+ *  {@link ProjectSource.fetchDocPreload}). */
+export function fetchDocPreload(slug: string, relPath: string): Promise<Uint8Array | null> {
+  return projectSource().fetchDocPreload?.(slug, relPath) ?? Promise.resolve(null);
+}
+
 /**
  * Persist a saved file. A writable source (the backend) uploads it; a read-only
  * source (the static demo gallery) has no upload target, so the save downloads

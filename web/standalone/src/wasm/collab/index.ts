@@ -1,8 +1,9 @@
 import * as Y from "yjs";
 import { Y_KDOC_META, type KicadDoc, type KicadItem } from "@pcbjam/shared";
-import { clog } from "./debug";
+import { clog, cwarn } from "./debug";
 import {
   connectProvider,
+  preloadSupported,
   type ProviderConfig,
   type YjsProvider,
 } from "./provider";
@@ -172,6 +173,10 @@ const CONNECT_TIMEOUT_MS = 30_000;
  * (findings C-1: no orphaned doc or socket), including a provider whose
  * construction resolves only after the race was lost.
  */
+/** Transaction origin of an HTTP preload (selfhost 0004 part 1). */
+export const PRELOAD_ORIGIN = Symbol("collab-preload");
+export { CollabPreloadMismatchError } from "./preload-error";
+
 export async function connectKicadDoc(opts: {
   provider: ProviderConfig;
   room: string;
@@ -187,6 +192,12 @@ export async function connectKicadDoc(opts: {
   /** Gateway only (0004 §2.2): pull at-rest state while passive — a
    *  data-only mirror that never wakes the doc's BoardRoom. */
   passiveSync?: boolean;
+  /** selfhost 0004 part 1: the room's state, fetched over HTTP. Applied
+   *  before the subscription so the socket only carries the diff. Ignored
+   *  by providers that can't guard it ({@link preloadSupported}). A room
+   *  whose history was replaced since rejects the connect with
+   *  `CollabPreloadMismatchError`; connect again without it. */
+  preload?: Uint8Array;
 }): Promise<KicadDocSession> {
   const timeoutMs = opts.timeoutMs ?? CONNECT_TIMEOUT_MS;
   // An already-aborted owner never gets a session — even one that could
@@ -216,10 +227,23 @@ export async function connectKicadDoc(opts: {
   // its rejection so a post-success abort can't surface as unhandled.
   fail.catch(() => {});
 
+  let preloadSv: Uint8Array | undefined;
+  if (opts.preload && preloadSupported(opts.provider, opts.room)) {
+    try {
+      Y.applyUpdate(doc, opts.preload, PRELOAD_ORIGIN);
+      preloadSv = Y.encodeStateVector(doc);
+    } catch (err) {
+      // An undecodable preload: start clean, the socket brings everything.
+      cwarn("collab preload could not be applied; syncing over the socket", err);
+      doc.destroy();
+      return connectKicadDoc({ ...opts, preload: undefined });
+    }
+  }
   const providerPromise = connectProvider(doc, opts.provider, {
     room: opts.room,
     passive: opts.passive,
     passiveSync: opts.passiveSync,
+    ...(preloadSv ? { preloadSv } : {}),
   });
   providerPromise.catch(() => {}); // may lose the race and reject later
 

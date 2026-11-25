@@ -16,7 +16,9 @@ import {
   isGatewayFenced,
   onGatewayFenced,
   resetGatewayFenceForTests,
+  svCovers,
 } from "./gateway";
+import { CollabPreloadMismatchError } from "./preload-error";
 import { resetIdleMonitorForTests } from "./idle-policy";
 import { GATEWAY_FRAME_LIMIT, SYNC_TOO_LARGE_EVENT } from "./sync-limits";
 
@@ -191,6 +193,73 @@ describe("gateway facade — active documents", () => {
     ws.sent = [];
     ws.receiveText(JSON.stringify({ t: "resync", ch }));
     expect(ws.frames().filter((f) => f.type === 0).length).toBe(1);
+  });
+});
+
+describe("gateway facade — HTTP preload guard (selfhost 0004)", () => {
+  const step1Of = (d: Y.Doc): Uint8Array => {
+    const enc = encoding.createEncoder();
+    encoding.writeVarUint(enc, 0);
+    syncProtocol.writeSyncStep1(enc, d);
+    return encoding.toUint8Array(enc);
+  };
+
+  /** A room doc, and a client doc preloaded with its state. */
+  function preloaded() {
+    newProject();
+    const room = new Y.Doc();
+    room.getMap("m").set("k", "v");
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(room));
+    const facade = new GatewayDocFacade(doc, {
+      ...facadeOpts("big.kicad_pcb"),
+      preloadSv: Y.encodeStateVector(doc),
+    });
+    track(facade, doc, room);
+    const ws = FakeWebSocket.instances.at(-1)!;
+    ws.open();
+    const ch = ws.controls()[0]!.ch;
+    return { room, doc, facade, ws, ch };
+  }
+
+  it("svCovers: every preload clock must be in the server's vector", () => {
+    expect(svCovers(new Map([[1, 5], [2, 3]]), new Map([[1, 5]]))).toBe(true);
+    expect(svCovers(new Map([[1, 4]]), new Map([[1, 5]]))).toBe(false);
+    expect(svCovers(new Map(), new Map([[7, 1]]))).toBe(false);
+  });
+
+  it("subscribes with the preload's state vector and syncs a diff from the same history", async () => {
+    const { room, doc, facade, ws, ch } = preloaded();
+    const step1 = ws.frames().find((f) => f.type === 0)!;
+    room.getMap("m").set("later", 2);
+    // The room's own Step1 (relay connect) covers the preload: answered as usual.
+    ws.sent = [];
+    ws.receiveFrame(ch, step1Of(room));
+    expect(ws.frames().some((f) => f.type === 0)).toBe(true);
+    ws.receiveFrame(ch, step2From(room, step1.frame));
+    await facade.whenSynced();
+    expect(doc.getMap("m").toJSON()).toEqual({ k: "v", later: 2 });
+  });
+
+  it("a room on a replaced history: never answered, the connect fails, nothing more is sent", async () => {
+    const { doc, facade, ws, ch } = preloaded();
+    const synced = facade.whenSynced();
+    // onLoad compaction: the same content in a fresh history (new client ids).
+    const fresh = new Y.Doc();
+    fresh.getMap("m").set("k", "v");
+    cleanups.push(() => fresh.destroy());
+    const resets: number[] = [];
+    facade.onReset(() => resets.push(1));
+    ws.sent = [];
+    ws.receiveFrame(ch, step1Of(fresh));
+    await expect(synced).rejects.toBeInstanceOf(CollabPreloadMismatchError);
+    expect(resets).toHaveLength(1);
+    // No Step2 reply carried our history up, and later edits stay local.
+    doc.getMap("m").set("mine", 1);
+    ws.receiveFrame(ch, step2From(fresh));
+    expect(ws.frames().filter((f) => f.type === 0)).toHaveLength(0);
+    expect(doc.getMap("m").get("k")).toBe("v");
+    await expect(facade.whenSynced()).rejects.toBeInstanceOf(CollabPreloadMismatchError);
   });
 });
 
