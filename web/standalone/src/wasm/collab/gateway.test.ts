@@ -13,6 +13,7 @@ import {
   CollabFencedError,
   CollabSubRejectedError,
   GatewayDocFacade,
+  gatewayFenceReason,
   isGatewayFenced,
   onGatewayFenced,
   resetGatewayFenceForTests,
@@ -164,6 +165,7 @@ describe("gateway facade — active documents", () => {
       ch: expect.any(Number) as number,
       doc: "a.kicad_sch",
       mode: "active",
+      hist: "",
     });
     const step1 = ws.frames().find((f) => f.type === 0);
     expect(step1).toBeTruthy();
@@ -712,6 +714,38 @@ describe("gateway connection — generation fencing", () => {
     expect(FakeWebSocket.instances.length).toBe(2);
     expect(decodeURIComponent(FakeWebSocket.instances[1]!.url)).toContain(`:${copy}?`);
     expect(decodeURIComponent(FakeWebSocket.instances[0]!.url)).not.toContain(copy);
+  });
+
+  it("keeps the history the gateway names per document, also for a new facade on the same one (ysync 0015)", () => {
+    newProject();
+    const doc = new Y.Doc();
+    const a = new GatewayDocFacade(doc, facadeOpts("a.kicad_sch"));
+    const ws = FakeWebSocket.instances.at(-1)!;
+    ws.open();
+    const first = ws.controls().find((m) => m.t === "sub")!;
+    expect(first).toMatchObject({ hist: "" });
+    ws.receiveText(JSON.stringify({ t: "hist", ch: first.ch, id: "h1" }));
+    a.destroy();
+    const b = new GatewayDocFacade(doc, facadeOpts("a.kicad_sch"));
+    track(b, doc);
+    const again = FakeWebSocket.instances.at(-1)!;
+    if (again !== ws) again.open();
+    expect(again.controls().filter((m) => m.t === "sub").at(-1)).toMatchObject({ hist: "h1" });
+  });
+
+  it("suberr 409 history stops the tab like a fence, and says why (ysync 0015)", async () => {
+    newProject();
+    const doc = new Y.Doc();
+    const a = new GatewayDocFacade(doc, facadeOpts("a.kicad_sch"));
+    track(a, doc);
+    const ws = FakeWebSocket.instances.at(-1)!;
+    ws.open();
+    const ch = ws.controls().find((m) => m.t === "sub")!.ch;
+    const pending = a.whenSynced();
+    ws.receiveText(JSON.stringify({ t: "suberr", ch, status: 409, message: "history" }));
+    await expect(pending).rejects.toBeInstanceOf(CollabFencedError);
+    expect(isGatewayFenced()).toBe(true);
+    expect(gatewayFenceReason()).toBe("history");
   });
 
   it("suberr 409 generation fences the whole connection: waiters reject, no reconnect, listener fires once", async () => {

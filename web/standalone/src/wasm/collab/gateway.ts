@@ -35,6 +35,7 @@ import {
   GENERATION_CLOSE_CODE,
   GENERATION_REFUSED,
   isGenerationRefusal,
+  isHistoryRefusal,
   PRESENCE_DOC_PATH,
   projectRoomName,
   tagGatewayFrame,
@@ -86,6 +87,21 @@ export class CollabFencedError extends CollabSubRejectedError {
   }
 }
 
+/** Why the tab was fenced: its working copy moved on, or a document's history was replaced (ysync 0015). */
+export type FenceReason = "generation" | "history";
+let fencedReason: FenceReason = "generation";
+
+/** The reason of the fence (meaningful once {@link isGatewayFenced}). */
+export function gatewayFenceReason(): FenceReason {
+  return fencedReason;
+}
+
+/**
+ * The CRDT history each document belongs to (ysync 0015), as the gateway named it. Kept per Y.Doc, not per facade:
+ * a document handed to a new facade is still of the history it was filled from.
+ */
+const docHistories = new WeakMap<Y.Doc, string>();
+
 let fenced = false;
 const fencedCbs = new Set<() => void>();
 
@@ -106,9 +122,10 @@ export function onGatewayFenced(cb: () => void): () => void {
   };
 }
 
-function markFenced(): void {
+function markFenced(reason: FenceReason): void {
   if (fenced) return;
   fenced = true;
+  fencedReason = reason;
   // Test/debug handle: the e2e asserts the fence without driving the UI.
   if (typeof window !== "undefined") {
     (window as { __pcbjamFenced?: boolean }).__pcbjamFenced = true;
@@ -120,6 +137,7 @@ function markFenced(): void {
 /** Unit-test seam: forget the fence between tests. */
 export function resetGatewayFenceForTests(): void {
   fenced = false;
+  fencedReason = "generation";
   fencedCbs.clear();
   if (typeof window !== "undefined") {
     delete (window as { __pcbjamFenced?: boolean }).__pcbjamFenced;
@@ -227,7 +245,7 @@ class GatewayConnection {
    * never reconnect. Local edits stay in the Y.Docs / MEMFS of this tab for
    * an explicit recovery; nothing is replayed into the new generation.
    */
-  fence(): void {
+  fence(reason: FenceReason = "generation"): void {
     if (this.isFenced) return;
     this.isFenced = true;
     if (this.reconnectTimer !== undefined) {
@@ -238,7 +256,7 @@ class GatewayConnection {
     const wasOpen = this.open;
     this.ws = null;
     this.open = false;
-    console.warn(`[gateway] FENCED (working copy generation changed): ${this.room}`);
+    console.warn(`[gateway] FENCED (${reason === "history" ? "a document's history was replaced" : "working copy generation changed"}): ${this.room}`);
     if (ws) {
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
       try {
@@ -251,7 +269,7 @@ class GatewayConnection {
       if (wasOpen) facade.handleSocketDown();
       facade.handleFenced();
     }
-    markFenced();
+    markFenced(reason);
   }
 
   fencedState(): boolean {
@@ -654,6 +672,8 @@ export class GatewayDocFacade implements YjsProvider {
   subMsg(): GatewayClientMsg {
     const msg: GatewayClientMsg = { t: "sub", ch: this.ch, doc: this.docPath, mode: this.mode };
     if (this.gen !== undefined) msg.gen = this.gen;
+    // "" = nothing of any history in it yet (ysync 0015).
+    if (!this.isPresence && !this.isHintOnly) msg.hist = docHistories.get(this.doc) ?? "";
     return msg;
   }
 
@@ -699,6 +719,11 @@ export class GatewayDocFacade implements YjsProvider {
         this.conn.fence();
         return;
       }
+      if (isHistoryRefusal(msg.status, msg.message)) {
+        // The editor is bound to a document that can never be merged again: the whole tab stops, as on a fence.
+        this.conn.fence("history");
+        return;
+      }
       this.dead = new CollabSubRejectedError(
         this.docPath,
         msg.status,
@@ -707,6 +732,10 @@ export class GatewayDocFacade implements YjsProvider {
       cwarn(`[gateway] ${this.dead.message}`);
       for (const w of this.syncWaiters.splice(0)) w.reject(this.dead);
       for (const w of this.subWaiters.splice(0)) w.reject(this.dead);
+      return;
+    }
+    if (msg.t === "hist") {
+      docHistories.set(this.doc, msg.id);
       return;
     }
     if (msg.t === "resync") {

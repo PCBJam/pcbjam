@@ -1,4 +1,5 @@
 import { Button } from "@pcbjam/ui";
+import { gatewayFenceReason } from "@/wasm/collab/gateway";
 /**
  * Generation fence (git-integration 0004 §E): the working copy this tab was
  * booted on was updated underneath it (its base changed), so the gateway
@@ -13,11 +14,16 @@ import { Button } from "@pcbjam/ui";
  */
 export const FENCE_TITLE = "This working copy was updated.";
 export const FENCE_BODY = "Reload to continue; unsent edits stay in this tab.";
+/** A document's history was replaced (pcbjam-private ysync 0015). */
+export const FENCE_HISTORY_TITLE = "This file was cleaned up on the server.";
+export const FENCE_HISTORY_BODY =
+  "Reload to continue. Edits this tab has not sent are lost on reload; copy them out first.";
 /** The save-flow status line while fenced (also the not-committed outcome). */
 export const FENCE_SAVE_MESSAGE =
   "Save skipped: this working copy was updated - reload to continue";
 
 export function FenceOverlay() {
+  const history = gatewayFenceReason() === "history";
   return (
     <div
       data-testid="fence-overlay"
@@ -27,9 +33,9 @@ export function FenceOverlay() {
     >
       <div className="dark pointer-events-auto flex max-w-xl flex-col gap-2 rounded-lg border border-amber-400/60 bg-[#1a1a2e]/95 px-4 py-3 text-white shadow-lg">
         <p id="fence-title" className="font-mono text-sm font-semibold text-amber-200">
-          {FENCE_TITLE}
+          {history ? FENCE_HISTORY_TITLE : FENCE_TITLE}
         </p>
-        <p className="font-mono text-xs text-white/80">{FENCE_BODY}</p>
+        <p className="font-mono text-xs text-white/80">{history ? FENCE_HISTORY_BODY : FENCE_BODY}</p>
         <div className="flex gap-2">
           <Button
             data-testid="fence-reload"
