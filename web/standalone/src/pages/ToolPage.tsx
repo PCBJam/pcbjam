@@ -275,6 +275,7 @@ export function ToolPage() {
         docSource={docSource}
         sourceDescriptor={sourceDescriptor}
         readOnly={readOnly}
+        forkOffer={!!forkOffer && !!forkKey}
         commentAccess={commentAccess}
         onChangeMobileMode={onChangeMobileMode}
         onUseMobileLayout={onUseMobileLayout}

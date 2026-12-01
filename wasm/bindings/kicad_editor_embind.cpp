@@ -36,13 +36,17 @@
 #include <wx/menu.h>
 #include <wx/statusbr.h>
 #include <wx/aui/framemanager.h>
+#include <wx/hyperlink.h>
 #include <kiway.h>
 #include <kiway_player.h>
 #include <frame_type.h>
+#include <id.h>
 #include <mail_type.h>
 #include <kiway_mail.h>
 #include <pcbjam_read_only.h>
 #include <tool/action_toolbar.h>
+#include <pcbjam_editor_events.h>
+#include <widgets/wx_infobar.h>
 #include <tool/tool_action.h>
 #include <nlohmann/json.hpp>
 #include <project.h>
@@ -266,6 +270,8 @@ static bool chromeSkipsPane( const wxAuiPaneInfo& aPane )
     return aPane.dock_direction == wxAUI_DOCK_CENTER || aPane.name == wxT( "DrawFrame" );
 }
 
+static void viewerLayoutEnds();
+
 static bool kicadSetChrome( bool aShow )
 {
     wxFrame* frame =
@@ -273,6 +279,15 @@ static bool kicadSetChrome( bool aShow )
 
     if( !frame )
         return false;
+
+    // A locked session never gets the full chrome back: the side panels edit
+    // without going through the lock. It can have the canvas alone (aShow false)
+    // or the viewer layout (kicadSetViewerLayout).
+    if( aShow && PCBJAM_READ_ONLY::IsReadOnly() )
+        return false;
+
+    // The canvas-only chrome and the viewer layout exclude each other.
+    viewerLayoutEnds();
 
     wxMenuBar*    menuBar = frame->GetMenuBar();
     wxStatusBar*  statusBar = frame->GetStatusBar();
@@ -361,6 +376,61 @@ static bool kicadSetChrome( bool aShow )
 }
 
 
+// Message strips in a locked session (fork-on-edit, project-page 0006). KiCad
+// raises its message strip (the infobar) from any code that has something to
+// say, and some strips carry a link that opens Board Setup or the preferences
+// directly: no action is involved, so the lock never hears of the click. Two
+// things keep a strip from being used in a locked session, whatever it shows
+// of KiCad's interface:
+//  - every strip of the frame is disabled the moment the session is locked.
+//    The port delivers no click to a disabled window or to a child of one, and
+//    the links are children that are added later. This does not depend on when
+//    the next idle pass runs (a click can be delivered before it).
+//  - a strip that is up is closed on the next idle pass.
+static struct
+{
+    wxFrame*         boundTo = nullptr;
+    int              stripsClosed = 0;    ///< strips the idle check closed
+    bool             testHold = false;    ///< test only: a strip stays up (kicadViewerLayoutTest)
+    int              testLinkClicks = 0;  ///< test only: clicks that reached the test strip's link
+    wxHyperlinkCtrl* testLink = nullptr;  ///< test only: that link, while its strip has it
+} s_lockedSession;
+
+static void lockedSessionStrips( wxFrame* aFrame, bool aLocked, bool aClose )
+{
+    for( wxWindow* child : aFrame->GetChildren() )
+    {
+        WX_INFOBAR* strip = dynamic_cast<WX_INFOBAR*>( child );
+
+        if( !strip )
+            continue;
+
+        if( strip->IsThisEnabled() == aLocked )
+            strip->Enable( !aLocked );
+
+        if( aLocked && aClose && strip->IsShown() )
+        {
+            s_lockedSession.testLink = nullptr;
+            strip->Dismiss();
+            ++s_lockedSession.stripsClosed;
+        }
+    }
+}
+
+static void lockedSessionOnIdle( wxIdleEvent& aEvent )
+{
+    aEvent.Skip();
+
+    if( !PCBJAM_READ_ONLY::IsReadOnly() || s_lockedSession.testHold || !s_lockedSession.boundTo
+        || aEvent.GetEventObject() != s_lockedSession.boundTo )
+    {
+        return;
+    }
+
+    lockedSessionStrips( s_lockedSession.boundTo, true, true );
+}
+
+
 // Read-only viewer lock (read-only-viewer): flips the process-global
 // PCBJAM_READ_ONLY flag consumed by TOOL_MANAGER (view-only action allowlist)
 // and the selection tools (nothing selectable), and mirrors it onto the
@@ -378,7 +448,474 @@ static bool kicadSetReadOnly( bool aReadOnly )
 
     PCBJAM_READ_ONLY::Set( aReadOnly );
     frame->Prj().SetReadOnly( aReadOnly );
+
+    // The message strips: inert and closed while locked (lockedSessionStrips).
+    lockedSessionStrips( frame, aReadOnly, true );
+
+    if( aReadOnly && s_lockedSession.boundTo != frame )
+    {
+        frame->Bind( wxEVT_IDLE, &lockedSessionOnIdle );
+        s_lockedSession.boundTo = frame;
+    }
+
     return true;
+}
+
+
+// Viewer layout (fork-on-edit, project-page 0006): what a signed-in visitor of a
+// public project sees in a locked session. Toolbars, menu bar and status bar
+// are shown; every other pane (KiCad's side panels, the infobar, the message
+// panel) is closed, because several of them change the design without going
+// through the lock; a toolbar control that is not a button is greyed out
+// unless it is known to change the view only. Fail-safe both ways: a pane or
+// a control nobody checked is closed or greyed out, never exposed.
+//
+// KiCad rebuilds its toolbars on its own (theme change, the live simulation's
+// Play button, a toolbar configuration): the controls come back enabled. So
+// KiCad calls pcbjam_toolbars_recreated() at the end of every rebuild, and
+// the layout is put back before control returns to the browser.
+//
+// KiCad also opens one kind of pane on its own: its message strip (the infobar),
+// from any code that has something to say. No action is involved, so nothing
+// announces it; the layout is therefore checked on every idle pass. Idle does
+// not run before every click (the port runs it on every third pass of its
+// loop), so the strips are also disabled for the whole locked session
+// (lockedSessionStrips): a strip that is up for a moment cannot be used.
+//
+// A layout that cannot be put back ends: the canvas alone is shown, which
+// needs nothing put back, and the page is told (pcbjam:viewer-layout-lost).
+static struct
+{
+    wxFrame* frame = nullptr;
+    bool     active = false;
+    int      rebuilds = 0;     ///< toolbar rebuilds seen while the layout was on
+    int      undone = 0;       ///< of those, the ones that had undone a part of it
+    int      themeApplies = 0; ///< theme applies seen while the layout was on
+    int      themeUndone = 0;  ///< of those, the ones that found a part of it undone
+    int      idleRepairs = 0;  ///< times the idle check had to put the layout back
+    bool     repairFailed = false; ///< a repair did not hold: the layout ended
+    bool     testFailRepair = false; ///< test only: the next idle check fails its repair
+    std::string lastIdleFaults;    ///< what the last idle repair found, in words
+    wxFrame* idleBoundTo = nullptr;
+} s_viewerLayout;
+
+static void viewerLayoutEnds()
+{
+    s_viewerLayout.active = false;
+    s_viewerLayout.frame = nullptr;
+}
+
+/// File > Open Recent. Its rows are plain menu ids, not actions: KiCad's frame
+/// loads the named file directly, and the lock never hears of it. In a locked
+/// session that would replace the board or sheet on screen with a file of the
+/// editor's own file system, under the collab binding. A handler bound on the
+/// frame runs before the frame's own event table, so the event is taken here
+/// and reported like a blocked menu action (the page then offers the fork).
+/// Emptying the list instead does not hold: KiCad adds the open file again at
+/// every save into its own file system, and the menu bar keeps a copy of the rows.
+static void viewerLayoutOnRecentFile( wxCommandEvent& aEvent )
+{
+    if( !PCBJAM_READ_ONLY::IsReadOnly() )
+    {
+        aEvent.Skip();
+        return;
+    }
+
+    PCBJAM_EDITOR_EVENTS::ActionBlocked( aEvent.GetId() == ID_FILE_LIST_CLEAR ? "pcbjam.recentFiles.clear"
+                                                                              : "pcbjam.recentFiles.open",
+                                         "menu", false );
+}
+
+/// The frame the viewer layout exists for: the PCB or the schematic editor.
+/// The symbol and footprint editors share the engine and get no layout.
+static wxFrame* viewerLayoutFrame()
+{
+    KIWAY_PLAYER* frame =
+            wxTheApp ? dynamic_cast<KIWAY_PLAYER*>( wxTheApp->GetTopWindow() ) : nullptr;
+
+    if( !frame || !( frame->IsType( FRAME_PCB_EDITOR ) || frame->IsType( FRAME_SCH ) ) )
+        return nullptr;
+
+    return frame;
+}
+
+/// Toolbar controls that only change the view. Checked one by one; anything
+/// else (track width, via size, variant, override locks, a control added
+/// upstream later) is greyed out.
+static bool viewerLayoutKeepsControl( const wxWindow* aControl )
+{
+    switch( aControl->GetId() )
+    {
+    case ID_ON_GRID_SELECT:
+    case ID_ON_ZOOM_SELECT:
+    case ID_ON_LAYER_SELECT:
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+/// Everything that differs from the layout right now, in words (empty: it holds).
+/// `aDetail` also gets the full picture, for the proof and for tests.
+static std::vector<std::string> viewerLayoutFaults( wxFrame* aFrame, nlohmann::json* aDetail = nullptr )
+{
+    std::vector<std::string> faults;
+    wxAuiManager*            mgr = wxAuiManager::GetManager( aFrame );
+    int                      toolbars = 0;
+
+    if( !aFrame->GetMenuBar() || !aFrame->GetMenuBar()->IsShown() )
+        faults.push_back( "menu bar hidden" );
+
+    if( !aFrame->GetStatusBar() || !aFrame->GetStatusBar()->IsShown() )
+        faults.push_back( "status bar hidden" );
+
+    if( !mgr )
+    {
+        faults.push_back( "no pane manager" );
+        return faults;
+    }
+
+    wxAuiPaneInfoArray& panes = mgr->GetAllPanes();
+
+    for( size_t i = 0; i < panes.GetCount(); ++i )
+    {
+        wxAuiPaneInfo&    pane = panes.Item( i );
+        const std::string name = pane.name.ToStdString();
+
+        if( chromeSkipsPane( pane ) )
+            continue;
+
+        ACTION_TOOLBAR* toolbar = dynamic_cast<ACTION_TOOLBAR*>( pane.window );
+
+        if( aDetail )
+            ( *aDetail )["panes"].push_back( { { "name", name }, { "toolbar", toolbar != nullptr },
+                                              { "shown", pane.IsShown() } } );
+
+        if( !toolbar )
+        {
+            if( pane.IsShown() )
+                faults.push_back( "pane shown: " + name );
+
+            continue;
+        }
+
+        ++toolbars;
+
+        if( !pane.IsShown() )
+            faults.push_back( "toolbar hidden: " + name );
+
+        for( wxWindow* child : toolbar->GetChildren() )
+        {
+            const bool kept = viewerLayoutKeepsControl( child );
+
+            if( aDetail )
+                ( *aDetail )["controls"].push_back( { { "toolbar", name }, { "id", child->GetId() },
+                                                     { "kept", kept }, { "enabled", child->IsEnabled() } } );
+
+            if( !kept && child->IsEnabled() )
+                faults.push_back( "control enabled: " + name + " #" + std::to_string( child->GetId() ) );
+        }
+    }
+
+    if( toolbars == 0 )
+        faults.push_back( "no toolbar" );
+
+    return faults;
+}
+
+/// The same question as viewerLayoutFaults(), answered without building the
+/// words: it runs on every idle pass.
+static bool viewerLayoutHolds( wxFrame* aFrame )
+{
+    wxAuiManager* mgr = wxAuiManager::GetManager( aFrame );
+
+    if( !mgr || !aFrame->GetMenuBar() || !aFrame->GetMenuBar()->IsShown() || !aFrame->GetStatusBar()
+        || !aFrame->GetStatusBar()->IsShown() )
+    {
+        return false;
+    }
+
+    wxAuiPaneInfoArray& panes = mgr->GetAllPanes();
+
+    for( size_t i = 0; i < panes.GetCount(); ++i )
+    {
+        wxAuiPaneInfo& pane = panes.Item( i );
+
+        if( chromeSkipsPane( pane ) )
+            continue;
+
+        ACTION_TOOLBAR* toolbar = dynamic_cast<ACTION_TOOLBAR*>( pane.window );
+
+        if( pane.IsShown() != ( toolbar != nullptr ) )
+            return false;
+
+        if( !toolbar )
+            continue;
+
+        for( wxWindow* child : toolbar->GetChildren() )
+        {
+            if( !viewerLayoutKeepsControl( child ) && child->IsEnabled() )
+                return false;
+        }
+    }
+
+    return true;
+}
+
+static bool viewerLayoutApply( wxFrame* aFrame )
+{
+    wxAuiManager* mgr = wxAuiManager::GetManager( aFrame );
+
+    if( !mgr )
+        return false;
+
+    if( wxMenuBar* menuBar = aFrame->GetMenuBar() )
+        menuBar->Show( true );
+
+    if( wxStatusBar* statusBar = aFrame->GetStatusBar() )
+        statusBar->Show( true );
+
+    // A message strip that is up is closed the way its own close button does it
+    // (timer, callback), before its pane is hidden with the others. The PCB
+    // editor has two strips (the second one for notices of a load).
+    for( wxWindow* child : aFrame->GetChildren() )
+    {
+        if( WX_INFOBAR* strip = dynamic_cast<WX_INFOBAR*>( child ); strip && strip->IsShown() )
+            strip->Dismiss();
+    }
+
+    wxAuiPaneInfoArray& panes = mgr->GetAllPanes();
+
+    for( size_t i = 0; i < panes.GetCount(); ++i )
+    {
+        wxAuiPaneInfo& pane = panes.Item( i );
+
+        if( chromeSkipsPane( pane ) )
+            continue;
+
+        ACTION_TOOLBAR* toolbar = dynamic_cast<ACTION_TOOLBAR*>( pane.window );
+
+        pane.Show( toolbar != nullptr );
+
+        if( !toolbar )
+            continue;
+
+        for( wxWindow* child : toolbar->GetChildren() )
+        {
+            if( !viewerLayoutKeepsControl( child ) )
+                child->Enable( false );
+        }
+    }
+
+    mgr->Update();
+    aFrame->SendSizeEvent();
+
+    return viewerLayoutFaults( aFrame ).empty();
+}
+
+/// The idle check: a pane KiCad opened by itself (its message strip) is closed
+/// here. A repair that does not hold ends the layout: the session falls back
+/// to the canvas alone, and the page is told, so that it never goes on showing
+/// toolbars over a layout nobody vouches for.
+static void viewerLayoutOnIdle( wxIdleEvent& aEvent )
+{
+    aEvent.Skip();
+
+    if( !s_viewerLayout.active || s_viewerLayout.repairFailed || !s_viewerLayout.frame
+        || s_lockedSession.testHold || aEvent.GetEventObject() != s_viewerLayout.frame )
+    {
+        return;
+    }
+
+    const bool forced = s_viewerLayout.testFailRepair;
+
+    if( !forced && viewerLayoutHolds( s_viewerLayout.frame ) )
+        return;
+
+    ++s_viewerLayout.idleRepairs;
+    s_viewerLayout.lastIdleFaults.clear();
+
+    for( const std::string& fault : viewerLayoutFaults( s_viewerLayout.frame ) )
+        s_viewerLayout.lastIdleFaults += ( s_viewerLayout.lastIdleFaults.empty() ? "" : "; " ) + fault;
+
+    if( forced || !viewerLayoutApply( s_viewerLayout.frame ) )
+    {
+        s_viewerLayout.testFailRepair = false;
+        s_viewerLayout.repairFailed = true;
+
+        const bool hidden = kicadSetChrome( false ); // ends the layout
+
+        EM_ASM( {
+            try
+            {
+                window.dispatchEvent( new CustomEvent( 'pcbjam:viewer-layout-lost',
+                        { detail: { hidden: !!$0, faults: UTF8ToString( $1 ) } } ) );
+            }
+            catch( e ) { console.error( '[pcbjam] viewer-layout-lost listener threw', e ); }
+        }, hidden ? 1 : 0, s_viewerLayout.lastIdleFaults.c_str() );
+    }
+}
+
+/// Turn the viewer layout on. Answers whether it holds in full; false also until
+/// the editor frame exists and on a frame that gets no layout. There is no way
+/// back to a writable layout within one page (a fork restarts the editor).
+static bool kicadSetViewerLayout()
+{
+    wxFrame* frame = viewerLayoutFrame();
+
+    if( !frame )
+        return false;
+
+    // The chrome may have been hidden before (the boot hides it for every viewer):
+    // its snapshot must not hide the toolbars again after a theme change.
+    s_chromeSnap.valid = false;
+
+    s_viewerLayout.frame = frame;
+    s_viewerLayout.active = true;
+    s_viewerLayout.repairFailed = false;
+
+    if( !viewerLayoutApply( frame ) )
+    {
+        viewerLayoutEnds();
+        return false;
+    }
+
+    // Bound once per frame; the handlers do nothing while the layout is off
+    // (the idle check) or the session is not locked (the recent files).
+    if( s_viewerLayout.idleBoundTo != frame )
+    {
+        frame->Bind( wxEVT_IDLE, &viewerLayoutOnIdle );
+        frame->Bind( wxEVT_MENU, &viewerLayoutOnRecentFile, ID_FILE1, ID_FILEMAX );
+        frame->Bind( wxEVT_MENU, &viewerLayoutOnRecentFile, ID_FILE_LIST_CLEAR );
+        s_viewerLayout.idleBoundTo = frame;
+    }
+
+    return true;
+}
+
+/// KiCad rebuilt the toolbars of `aFrame` (EDA_BASE_FRAME::RecreateToolbars, see
+/// pcbjam_editor_events.h). Strong definition of the weak hook.
+extern "C" void pcbjam_toolbars_recreated( wxWindow* aFrame )
+{
+    if( !s_viewerLayout.active || aFrame != s_viewerLayout.frame )
+        return;
+
+    ++s_viewerLayout.rebuilds;
+
+    if( !viewerLayoutFaults( s_viewerLayout.frame ).empty() )
+        ++s_viewerLayout.undone;
+
+    viewerLayoutApply( s_viewerLayout.frame );
+}
+
+/// What the layout looks like right now, as JSON: { active, ok, faults, rebuilds,
+/// undone, themeApplies, themeUndone, idleRepairs, repairFailed, panes, controls }.
+/// For tests and for the shell's boot check.
+static std::string kicadViewerLayoutState()
+{
+    nlohmann::json out = { { "active", s_viewerLayout.active },
+                           { "rebuilds", s_viewerLayout.rebuilds },
+                           { "undone", s_viewerLayout.undone },
+                           { "themeApplies", s_viewerLayout.themeApplies },
+                           { "themeUndone", s_viewerLayout.themeUndone },
+                           { "idleRepairs", s_viewerLayout.idleRepairs },
+                           { "repairFailed", s_viewerLayout.repairFailed },
+                           { "lastIdleFaults", s_viewerLayout.lastIdleFaults },
+                           { "stripsClosed", s_lockedSession.stripsClosed },
+                           { "panes", nlohmann::json::array() },
+                           { "controls", nlohmann::json::array() },
+                           { "faults", nlohmann::json::array() } };
+
+    wxFrame* frame = viewerLayoutFrame();
+
+    if( frame )
+        out["faults"] = viewerLayoutFaults( frame, &out );
+
+    out["ok"] = frame && s_viewerLayout.active && out["faults"].empty();
+    return out.dump();
+}
+
+/// 1: the engine reports blocked actions ({ type: "blocked" } editor events) and
+/// puts the viewer layout back after a toolbar rebuild.
+static int kicadViewerLayoutVersion()
+{
+    return 1;
+}
+
+/// Test only (apps/tests, editor-fork-offer-toolbars.spec): the two things a
+/// locked session has to survive and that no visitor can be made to do on demand.
+///  "strip":   raise a message strip with a link, the way KiCad's own code does,
+///             and keep it up so that a real click can be tried on the link.
+///             Answers what holds right after ShowMessage, before any idle pass.
+///  "probe":   where that link is and how many clicks reached it.
+///  "release": the idle checks close strips again.
+///  "repair":  the next idle check finds the viewer layout broken beyond repair.
+static std::string kicadViewerLayoutTest( const std::string& aWhat )
+{
+    EDA_BASE_FRAME* frame =
+            wxTheApp ? dynamic_cast<EDA_BASE_FRAME*>( wxTheApp->GetTopWindow() ) : nullptr;
+    WX_INFOBAR*     strip = frame ? frame->GetInfoBar() : nullptr;
+    nlohmann::json  out = { { "ok", false } };
+
+    if( !frame || !strip )
+        return out.dump();
+
+    if( aWhat == "strip" )
+    {
+        s_lockedSession.testHold = true;
+
+        wxHyperlinkCtrl* link = new wxHyperlinkCtrl( strip, wxID_ANY, wxS( "Edit design rules" ),
+                                                     wxEmptyString );
+
+        link->Bind( wxEVT_COMMAND_HYPERLINK,
+                    []( wxHyperlinkEvent& )
+                    {
+                        ++s_lockedSession.testLinkClicks;
+                    } );
+
+        strip->RemoveAllButtons();
+        strip->AddButton( link );
+        strip->AddCloseButton();
+        strip->ShowMessage( wxS( "A test strip with a link." ), wxICON_ERROR );
+        s_lockedSession.testLink = link;
+    }
+    else if( aWhat == "release" )
+    {
+        s_lockedSession.testHold = false;
+    }
+    else if( aWhat == "repair" )
+    {
+        if( !s_viewerLayout.active )
+            return out.dump();
+
+        s_viewerLayout.testFailRepair = true;
+    }
+    else if( aWhat != "probe" )
+    {
+        return out.dump();
+    }
+
+    out = { { "ok", true },
+            { "locked", PCBJAM_READ_ONLY::IsReadOnly() },
+            { "shown", strip->IsShown() },
+            { "stripEnabled", strip->IsEnabled() },
+            { "clicks", s_lockedSession.testLinkClicks },
+            { "stripsClosed", s_lockedSession.stripsClosed } };
+
+    wxHyperlinkCtrl* link = s_lockedSession.testLink;
+
+    // KiCad's own code may have taken the strip's buttons away since
+    if( link && strip->IsShown() && strip->GetChildren().Find( link ) )
+    {
+        const wxPoint at = link->GetScreenPosition();
+        const wxSize  size = link->GetSize();
+
+        out["link"] = { { "enabled", link->IsEnabled() }, { "x", at.x }, { "y", at.y },
+                        { "w", size.x }, { "h", size.y } };
+    }
+
+    return out.dump();
 }
 
 
@@ -710,7 +1247,20 @@ static void setColorTheme( std::string aTheme )
     // pcbjam_theme.h, because the chrome snapshot is merged-image state.
     pcbjam_theme::g_afterThemeApplied = []() {
         if( s_chromeSnap.valid )
+        {
             kicadSetChrome( false );
+        }
+        else if( s_viewerLayout.active && s_viewerLayout.frame == viewerLayoutFrame() )
+        {
+            // fork-on-edit: the panes come back shown too; the rebuild hook has
+            // already put the toolbars back by now.
+            ++s_viewerLayout.themeApplies;
+
+            if( !viewerLayoutFaults( s_viewerLayout.frame ).empty() )
+                ++s_viewerLayout.themeUndone;
+
+            viewerLayoutApply( s_viewerLayout.frame );
+        }
     };
 
     pcbSetColorTheme( aTheme );
@@ -875,6 +1425,10 @@ EMSCRIPTEN_BINDINGS(kicad_editor) {
 
     // Read-only viewer lock (read-only-viewer).
     function("kicadSetReadOnly", &kicadSetReadOnly);
+    function("kicadSetViewerLayout", &kicadSetViewerLayout);
+    function("kicadViewerLayoutState", &kicadViewerLayoutState);
+    function("kicadViewerLayoutVersion", &kicadViewerLayoutVersion);
+    function("kicadViewerLayoutTest", &kicadViewerLayoutTest);
 
     // Cross-tab cross-probing (cross-probe 0001).
     function("kicadCrossProbeExec", &kicadCrossProbeExec);

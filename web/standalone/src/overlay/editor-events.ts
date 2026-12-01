@@ -18,7 +18,14 @@ export type EditorEvent =
    *  the point count and the traces now plotted (overlay-system 0006). */
   | { type: "simFinished"; kind: string; ok: boolean; points: number; traces: string[] }
   /** The simulator's plot changed (a probe click, the signals list): the traces it shows. */
-  | { type: "simPlotChanged"; kind: string; traces: string[] };
+  | { type: "simPlotChanged"; kind: string; traces: string[] }
+  /** A view-only session swallowed this action (fork on edit, project-page 0006). It did NOT
+   *  run, so it is a type of its own and never an "action". `source` says whether the person
+   *  asked for it and how; "none" is an action KiCad issued by itself, or a gesture on the
+   *  canvas (a drag, a double-click). `hasSelection`: something was selected at that moment. */
+  | { type: "blocked"; name: string; source: BlockedSource; hasSelection: boolean };
+
+export type BlockedSource = "toolbar" | "menu" | "hotkey" | "none";
 
 export type EditorEventType = EditorEvent["type"];
 
@@ -47,6 +54,10 @@ export function parseEditorEvent(detail: unknown): EditorEvent | null {
     const warnings = n(d.warnings);
     if (errors === null || warnings === null) return null;
     return { type: "checkFinished", kind: d.kind, errors, warnings, unconnected: n(d.unconnected) ?? 0 };
+  }
+  if (d.type === "blocked" && typeof d.name === "string" && d.name && d.name.length <= 128) {
+    const source = d.source === "toolbar" || d.source === "menu" || d.source === "hotkey" ? d.source : "none";
+    return { type: "blocked", name: d.name, source, hasSelection: d.hasSelection === true };
   }
   if ((d.type === "simFinished" || d.type === "simPlotChanged") && typeof d.kind === "string" && d.kind.length <= 16) {
     const traces = Array.isArray(d.traces)

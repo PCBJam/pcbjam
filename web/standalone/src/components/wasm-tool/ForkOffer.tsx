@@ -15,14 +15,21 @@ import type { Tool } from "@pcbjam/shared";
 import {
   bindForkOffer,
   closeForkOffer,
+  dismissForkHint,
   endForkOffer,
+  leaveForCopy,
+  rememberForkedCopy,
+  forkOfferState,
   isForkOfferSession,
   noteForkedCopy,
+  openForkOffer,
+  reportBlocked,
   useForkOffer,
   type ForkCopyRef,
   type ForkOfferPayload,
   type ForkOfferSession,
 } from "@/lib/fork-offer";
+import { onEditorEvent } from "@/overlay/editor-events";
 import {
   appPageUrl,
   billingUrl,
@@ -43,7 +50,9 @@ import {
  *
  * `ForkOfferHost` binds the backend's offer to the session on screen (the
  * Session menu's "Fork to edit" row opens the dialog through lib/fork-offer)
- * and renders the dialog while it is open.
+ * and renders the dialog while it is open. It also hears every action the
+ * locked editor blocked: a blocked button, menu item, hotkey or drag opens the
+ * dialog, or shows the small hint once the visitor chose to keep viewing.
  *
  * The dialog belongs to the SESSION (`sessionKey`: the person, the project,
  * the working copy), not to the offer's hints. The page fetches its boot
@@ -74,15 +83,51 @@ export function ForkOfferHost({
   }, [sessionKey, hints, scope, slug, path, tool]);
   // The session ends with the page, or when the offer is taken back.
   React.useEffect(() => endForkOffer, []);
+  // What the locked editor blocked (overlay/editor-events). The rule is in lib/fork-offer.
+  React.useEffect(
+    () =>
+      onEditorEvent((e) => {
+        if (e.type === "blocked") reportBlocked(e);
+      }),
+    [],
+  );
 
   const state = useForkOffer();
-  if (!state.session || !state.open) return null;
+  if (!state.session) return null;
+  if (!state.open) return state.hint ? <ForkHint /> : null;
   return (
     <ForkOfferDialog
       key={state.session.key}
       session={state.session}
       knownCopy={state.made ?? state.session.offer.copy}
+      localChange={state.tainted}
     />
+  );
+}
+
+const HINT_MS = 4000;
+
+/**
+ * The hint a visitor gets for an edit hotkey or a drag after they chose to
+ * keep viewing: it says why nothing happened, without the dialog again. A
+ * click on it opens the dialog.
+ */
+function ForkHint() {
+  React.useEffect(() => {
+    const t = window.setTimeout(dismissForkHint, HINT_MS);
+    return () => window.clearTimeout(t);
+  }, []);
+  return (
+    <Button
+      type="button"
+      variant="plain"
+      size="text"
+      data-testid="fork-offer-hint"
+      onClick={() => openForkOffer()}
+      className="fixed bottom-12 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-full border border-border bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-md"
+    >
+      View only. <span className="font-medium underline underline-offset-4">Fork to edit.</span>
+    </Button>
   );
 }
 
@@ -102,7 +147,30 @@ type Phase =
 
 const linkClass = "font-medium text-foreground underline underline-offset-4";
 
-function ForkOfferDialog({ session, knownCopy }: { session: ForkOfferSession; knownCopy: ForkCopyRef | undefined }) {
+/**
+ * A click on a link to the copy that replaces this page (not one that opens a
+ * new tab or window, which leaves this page and its run alone): what runs only
+ * in this tab ends first, and then the copy is loaded ({@link leaveForCopy}).
+ */
+const leaveForTheCopy = (e: React.MouseEvent<HTMLAnchorElement>): void => {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  void leaveForCopy(e.currentTarget.href);
+};
+
+/** After this long on the old page, a navigation to the copy is taken for one that did not happen. */
+const STILL_HERE_MS = 8000;
+
+function ForkOfferDialog({
+  session,
+  knownCopy,
+  localChange,
+}: {
+  session: ForkOfferSession;
+  knownCopy: ForkCopyRef | undefined;
+  /** The safety net fired: this view is no longer the project, so leaving the dialog reloads the page. */
+  localChange: boolean;
+}) {
   const { key, offer, source, path, tool } = session;
   const [phase, setPhase] = React.useState<Phase>({ at: "ask" });
   const [wantPrivate, setWantPrivate] = React.useState(false);
@@ -136,6 +204,13 @@ function ForkOfferDialog({ session, knownCopy }: { session: ForkOfferSession; kn
 
   const close = () => {
     if (working) return;
+    // After a local change the view on screen is not the project any more: the
+    // only way back to it is a reload. Read from the store, not from the prop:
+    // the change can arrive while the dialog is already open.
+    if (forkOfferState().tainted) {
+      window.location.reload();
+      return;
+    }
     if (phase.at === "made") {
       // The copy exists: the next time the dialog opens, it knows about it.
       noteForkedCopy(key, phase.copy);
@@ -170,8 +245,18 @@ function ForkOfferDialog({ session, knownCopy }: { session: ForkOfferSession; kn
       const viewOnly = storageFull || listing?.readOnly === "plan";
       if (landing.missing.length === 0 && !landing.unread && !viewOnly) {
         // Nothing to tell: load the copy (its editor, or its page when no file
-        // was open). The loader stays up until the page is replaced.
-        window.location.assign(landing.editorUrl ?? landing.pageUrl);
+        // was open). The loader stays up until the page is replaced. A live
+        // simulation of this tab ends first: the copy opens with nothing running.
+        // The copy exists whatever becomes of the navigation, so it is known
+        // from here on.
+        rememberForkedCopy(key, answer.copy);
+        await leaveForCopy(landing.editorUrl ?? landing.pageUrl);
+        // A navigation that does not happen (the browser asked "Leave site?" and
+        // the visitor stayed, or the address did not load) must not leave a
+        // loader that never ends and a dialog that cannot be closed.
+        window.setTimeout(() => {
+          if (stillHere()) setPhase({ at: "made", copy: answer.copy, landing, storageFull, viewOnly });
+        }, STILL_HERE_MS);
         return;
       }
       setPhase({ at: "made", copy: answer.copy, landing, storageFull, viewOnly });
@@ -198,6 +283,13 @@ function ForkOfferDialog({ session, knownCopy }: { session: ForkOfferSession; kn
         data-testid="fork-offer-dialog"
         data-phase={phase.at}
         data-known-copy={knownCopy ? `${knownCopy.scope}/${knownCopy.slug}` : ""}
+        data-local-change={localChange ? "yes" : "no"}
+        // The wx port takes every key from the window unless a text field has
+        // the focus, and this dialog's focus is on a button: without this, keys
+        // typed here would also zoom, pan and select on the board behind it.
+        onKeyDown={(e) => e.stopPropagation()}
+        onKeyUp={(e) => e.stopPropagation()}
+        onKeyPress={(e) => e.stopPropagation()}
         // While the copy is made the dialog stays: no Escape, no click outside, no close button.
         className={working ? "[&>button:last-child]:hidden" : undefined}
         // Escape is closed by hand. The wx port cancels every Escape at the
@@ -237,6 +329,12 @@ function ForkOfferDialog({ session, knownCopy }: { session: ForkOfferSession; kn
                     <span className="font-mono">
                       {knownCopy.scope}/{knownCopy.slug}
                     </span>
+                  </p>
+                )}
+                {localChange && (
+                  <p className="rounded-md border border-border bg-muted/50 p-3 text-sm" data-testid="fork-offer-local-change">
+                    Something in this view was changed, and a view-only session cannot save it. Fork the project to
+                    edit your own copy. Keep viewing reloads the page and shows the project as it is.
                   </p>
                 )}
                 <Notice notice={notice} offer={offer} source={source} storageFull={storageFull} />
@@ -281,7 +379,7 @@ function ForkOfferDialog({ session, knownCopy }: { session: ForkOfferSession; kn
                 )}
                 {knownCopy && (
                   <Button asChild variant={cannotFork || retry || privateRefused ? "outline" : "default"}>
-                    <a href={projectPageUrl(knownCopy.scope, knownCopy.slug)} data-testid="fork-offer-open-copy">
+                    <a href={projectPageUrl(knownCopy.scope, knownCopy.slug)} data-testid="fork-offer-open-copy" onClick={leaveForTheCopy}>
                       Open my copy
                     </a>
                   </Button>
@@ -425,13 +523,13 @@ function Made({ phase, wanted }: { phase: Extract<Phase, { at: "made" }>; wanted
       <DialogFooter>
         {landing.editorUrl && landing.missing.length > 0 && (
           <Button asChild variant="outline">
-            <a href={landing.pageUrl} data-testid="fork-offer-made-page">
+            <a href={landing.pageUrl} data-testid="fork-offer-made-page" onClick={leaveForTheCopy}>
               Project page
             </a>
           </Button>
         )}
         <Button asChild>
-          <a href={landing.editorUrl ?? landing.pageUrl} data-testid="fork-offer-made-open">
+          <a href={landing.editorUrl ?? landing.pageUrl} data-testid="fork-offer-made-open" onClick={leaveForTheCopy}>
             {landing.editorUrl ? "Open the editor" : "Open my copy"}
           </a>
         </Button>

@@ -35,6 +35,7 @@ import {
   type WireItem,
 } from "@pcbjam/shared";
 import { clog, cwarn } from "./debug";
+import { viewerLocalChange } from "./local-change";
 
 /**
  * The Slot-model collab binding (ysync 0008 Stage B) — the THIN RUNTIME over the
@@ -314,7 +315,16 @@ export function bindKicadCollab(
 
   // DOWN: local editor change → Y.Doc
   bridge.onItems((json: string) => {
-    if (readOnly) return; // viewer: local state never reaches the doc
+    if (readOnly) {
+      // viewer: local state never reaches the doc. That there IS local state means a control
+      // got past the lock (fork on edit, the safety net). A closed binding says so too: while
+      // a sheet switch waits for its room, and on a sheet that never gets one (a retry, a
+      // version this build cannot bind), this hook is the only one the engine has, and the
+      // session is as locked as before. The engine reports items for local changes only,
+      // never for showing another sheet, so nothing is reported that nobody did.
+      viewerLocalChange("items");
+      return;
+    }
     if (destroyed) return; // stale hook (bug 07) — a destroyed binding is inert
     let wire: ItemsWireDelta;
     try {

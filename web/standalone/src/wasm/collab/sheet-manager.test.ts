@@ -38,6 +38,7 @@ vi.mock("@pcbjam/shared", () => ({
 }));
 
 import { createSheetCollabManager } from "./sheet-manager";
+import { setViewerLocalChangeListener } from "./local-change";
 
 interface FakeDoc {
   on: ReturnType<typeof vi.fn>;
@@ -323,8 +324,23 @@ describe("sheet-manager layout save-sync (hollow-room guard)", () => {
       log: () => {},
     });
     await viewer.switchTo("root.kicad_sch");
-    viewer.syncEmbedded("root.kicad_sch", "x");
-    expect(syncLayoutToY).not.toHaveBeenCalled();
+    // A viewer writes nothing; its own change is only noted (fork on edit, the safety net).
+    const seen: string[] = [];
+    const off = setViewerLocalChangeListener((kind) => seen.push(kind));
+    try {
+      viewer.syncEmbedded("root.kicad_sch", "x");
+      await viewer.writeOffSheet("root.kicad_sch", "{}");
+      expect(syncLayoutToY).not.toHaveBeenCalled();
+      expect(seen).toEqual(["embedded", "offSheetItems"]);
+      viewer.syncEmbedded("missing.kicad_sch", "x");
+      expect(seen).toHaveLength(2);
+      // A writer's changes are never taken for a viewer's.
+      m.syncEmbedded("root.kicad_sch", "x");
+      await m.writeOffSheet("Headers.kicad_sch", "{}");
+      expect(seen).toHaveLength(2);
+    } finally {
+      off();
+    }
   });
 
   it("diffs each save against the layout the editor last agreed on (2026-09-21 audit)", async () => {

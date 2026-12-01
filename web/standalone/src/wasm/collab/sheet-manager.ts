@@ -41,6 +41,7 @@ import {
   type SchHeaderModule,
 } from "./header-sync";
 import { clog, cwarn } from "./debug";
+import { viewerLocalChange } from "./local-change";
 
 /**
  * Warm-pool multi-room collab manager for hierarchical schematics (subschemas).
@@ -546,7 +547,11 @@ export function createSheetCollabManager(opts: SheetManagerOptions): SheetCollab
 
   function syncEmbedded(sheetPath: string, text: string): void {
     const room = rooms.get(sheetPath);
-    if (!room || opts.readOnly || destroyed) return;
+    if (!room || destroyed) return;
+    if (opts.readOnly) {
+      viewerLocalChange("embedded");
+      return;
+    }
     const write = (): void => {
       // Same guard as the save-sync: never write a layout-only state into an empty room.
       if (!room.seeded && !ydocHasState(room.doc)) return;
@@ -572,7 +577,11 @@ export function createSheetCollabManager(opts: SheetManagerOptions): SheetCollab
   let offSheetQueue: Promise<void> = Promise.resolve();
 
   async function doWriteOffSheet(sheetPath: string, json: string): Promise<void> {
-    if (opts.readOnly || destroyed) return;
+    if (destroyed) return;
+    if (opts.readOnly) {
+      viewerLocalChange("offSheetItems");
+      return;
+    }
     // Raced a navigation INTO that sheet: its binding owns the editor now and
     // diffs against the native view — hand it the batch like any local emit.
     if (sheetPath === activePath && rooms.get(sheetPath)?.binding) {

@@ -44,6 +44,28 @@ describe("editor-events", () => {
     expect(parseEditorEvent(null)).toBeNull();
   });
 
+  it("reads a blocked action as its own type, never as an action that ran", () => {
+    expect(parseEditorEvent({ type: "blocked", name: "pcbnew.InteractiveRouter.SingleTrack", source: "toolbar", hasSelection: false })).toEqual({
+      type: "blocked",
+      name: "pcbnew.InteractiveRouter.SingleTrack",
+      source: "toolbar",
+      hasSelection: false,
+    });
+    // An unknown source is "nobody named it"; a selection only when the engine says so.
+    expect(parseEditorEvent({ type: "blocked", name: "a.b", source: "voice", hasSelection: 1 })).toEqual({
+      type: "blocked",
+      name: "a.b",
+      source: "none",
+      hasSelection: false,
+    });
+    expect(parseEditorEvent({ type: "blocked", name: "" })).toBeNull();
+    expect(parseEditorEvent({ type: "blocked", name: "x".repeat(129) })).toBeNull();
+
+    fire(target, { type: "blocked", name: "common.Interactive.paste", source: "hotkey", hasSelection: true });
+    expect(seen).toEqual([{ type: "blocked", name: "common.Interactive.paste", source: "hotkey", hasSelection: true }]);
+    expect(seen.some((e) => e.type === "action")).toBe(false);
+  });
+
   it("fans out actions", () => {
     fire(target, { type: "action", name: "eeschema.InteractiveDrawing.placeSymbol", depth: 0 });
     fire(target, { type: "bogus" });

@@ -19,6 +19,7 @@ import {
   type KicadItem,
 } from "@pcbjam/shared";
 import { bindKicadCollab, DOC_REVERTED_EVENT, SexprVersionError, type KicadItemsBridge } from "./kicad-binding";
+import { setViewerLocalChangeListener, type LocalChangeKind } from "./local-change";
 
 /**
  * A fake editor implementing the v2 items bridge over an in-memory flattened
@@ -757,6 +758,49 @@ describe("bindKicadCollab — read-only viewer (read-only-viewer)", () => {
     expect(viewer.store["pad-1"]!.body).toEqual(
       sexprToItems(`(pad "1" smd (at 5 5) (uuid "pad-1"))`, "fp-1").items["pad-1"]!.body,
     );
+  });
+
+  it("notes a viewer's own local change, never a remote one (fork on edit, the safety net)", () => {
+    const seen: LocalChangeKind[] = [];
+    const off = setViewerLocalChangeListener((kind) => seen.push(kind));
+    try {
+      const { a, b } = pair();
+      const writer = new FakeEditor();
+      const viewer = new FakeEditor();
+      seedEditor(writer, FP);
+      bindKicadCollab(a, writer).seed();
+      const bound = bindKicadCollab(b, viewer, { readOnly: true });
+      bound.seed();
+
+      // What another person does arrives through the doc: not a local change of the viewer.
+      writer.localUpsert(`(pad "1" smd (at 5 5) (uuid "pad-1"))`, "fp-1");
+      expect(seen).toEqual([]);
+
+      // The viewer's own editor reports a change: some control got past the lock.
+      viewer.localUpsert(`(pad "1" smd (at 9 9) (uuid "pad-1"))`, "fp-1");
+      expect(seen).toEqual(["items"]);
+
+      // A binding that is closed still reports: between two sheets (the switch waits for the
+      // room) its hook is the only one the engine has, and the session is as locked as before.
+      // It still writes nothing.
+      const before = Y.encodeStateAsUpdate(b);
+      bound.destroy();
+      viewer.localUpsert(`(pad "1" smd (at 7 7) (uuid "pad-1"))`, "fp-1");
+      expect(seen).toEqual(["items", "items"]);
+      expect(Y.encodeStateAsUpdate(b)).toEqual(before);
+
+      // The next binding puts its own hook in place: a writable one sends to the doc and
+      // reports nothing here.
+      bindKicadCollab(b, viewer).seed();
+      viewer.localUpsert(`(pad "1" smd (at 8 8) (uuid "pad-1"))`, "fp-1");
+      expect(seen).toEqual(["items", "items"]);
+
+      // A writer's own change goes to the doc, not to this listener.
+      writer.localUpsert(`(pad "1" smd (at 6 6) (uuid "pad-1"))`, "fp-1");
+      expect(seen).toEqual(["items", "items"]);
+    } finally {
+      off();
+    }
   });
 
   it("a viewer parked on an empty room streams a late writer's seed in", () => {

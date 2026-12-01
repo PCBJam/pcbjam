@@ -180,10 +180,34 @@ export interface SimPartsThermal {
 }
 
 /**
+ * In a view-only session whose visitor can fork the project (fork on edit, project-page
+ * 0006, D10): the lines a writer changes here have no field and no file chooser, so there
+ * is no blocked click to answer. Each such line gets this button, which opens the fork
+ * dialog. `what` says the line: "firmware", "clock" or "heat".
+ */
+function ForkToConfigure({ what, about, onFork }: { what: "firmware" | "clock" | "heat"; about: string; onFork: () => void }): React.ReactElement {
+  return (
+    <Tip content="This project is view only. Fork it to set this up in a copy of your own.">
+      <Button
+        data-testid="sim-part-fork"
+        data-what={what}
+        data-ref={about}
+        variant="outline"
+        size="xs"
+        className="ml-auto h-6 shrink-0 px-2 text-[11px]"
+        onClick={onFork}
+      >
+        Fork to configure
+      </Button>
+    </Tip>
+  );
+}
+
+/**
  * The line of a part's thermal pins: the name of the wire each one is on. The names are
  * written when a field is left or Enter is pressed, and only when they changed.
  */
-function ThermalLine({ row, thermal, put, onPut }: { row: SimPartRow; thermal: NonNullable<SimPartRow["thermal"]>; put: SimPartsThermal["put"]; onPut: () => void }): React.ReactElement {
+function ThermalLine({ row, thermal, put, onPut, onFork }: { row: SimPartRow; thermal: NonNullable<SimPartRow["thermal"]>; put: SimPartsThermal["put"]; onPut: () => void; onFork?: () => void }): React.ReactElement {
   const { pins, wires } = thermal;
   const named = pins.map((_, i) => wires[i] ?? "");
   const key = named.join(" ");
@@ -253,6 +277,7 @@ function ThermalLine({ row, thermal, put, onPut }: { row: SimPartRow; thermal: N
             )}
           </React.Fragment>
         ))}
+        {!put && onFork && <ForkToConfigure what="heat" about={row.ref} onFork={onFork} />}
       </div>
       {problem && (
         <p data-testid="sim-part-thermal-error" className="pb-1 pl-[4.25rem] pr-3 text-[11px] text-red-600 dark:text-red-300">
@@ -268,7 +293,7 @@ function ThermalLine({ row, thermal, put, onPut }: { row: SimPartRow; thermal: N
  * a field for the speed by hand ("16MHz"; empty leaves it to the schematic). It is written
  * when the field is left or Enter is pressed, and only when it changed.
  */
-function ClockLine({ chip, clock, set, onSet }: { chip: ChipFirmware; clock: ChipClockLine; set: SimPartsFirmware["set"]; onSet: () => void }): React.ReactElement {
+function ClockLine({ chip, clock, set, onSet, onFork }: { chip: ChipFirmware; clock: ChipClockLine; set: SimPartsFirmware["set"]; onSet: () => void; onFork?: () => void }): React.ReactElement {
   const shown = clock.value === clock.setting.default ? "" : clock.value;
   const [draft, setDraft] = React.useState(shown);
   const [busy, setBusy] = React.useState(false);
@@ -331,6 +356,7 @@ function ClockLine({ chip, clock, set, onSet }: { chip: ChipFirmware; clock: Chi
             />
           </Tip>
         )}
+        {!set && onFork && <ForkToConfigure what="clock" about={chip.ref} onFork={onFork} />}
       </div>
       {error && (
         <p data-testid="sim-part-clock-error" className="pb-1 pl-[4.25rem] pr-3 text-[11px] text-red-600 dark:text-red-300">
@@ -364,6 +390,7 @@ export function SimPartsPanel({
   thermal,
   report,
   show,
+  onFork,
   onClose,
 }: {
   mod: SimSymbolsModule;
@@ -378,6 +405,11 @@ export function SimPartsPanel({
   report?: LiveReport | null;
   /** Counts up when something asks for the list (a click on a run's notice): a collapsed panel opens. */
   show?: number;
+  /**
+   * Opens the fork dialog. Given only in a view-only session whose visitor can fork the
+   * project: the firmware, clock and heat lines then each get "Fork to configure".
+   */
+  onFork?: () => void;
   onClose: () => void;
 }) {
   const rootRef = React.useRef<HTMLDivElement | null>(null);
@@ -633,10 +665,11 @@ export function SimPartsPanel({
                         {mine?.busy ? "Storing..." : "Choose file..."}
                       </Button>
                     )}
+                    {!choose && onFork && <ForkToConfigure what="firmware" about={r.ref} onFork={onFork} />}
                   </div>
                 )}
-                {chip?.clock && <ClockLine chip={chip} clock={chip.clock} set={firmware?.set} onSet={refresh} />}
-                {thermal && r.state === "live" && r.thermal && <ThermalLine row={r} thermal={r.thermal} put={thermal.put} onPut={refresh} />}
+                {chip?.clock && <ClockLine chip={chip} clock={chip.clock} set={firmware?.set} onSet={refresh} onFork={onFork} />}
+                {thermal && r.state === "live" && r.thermal && <ThermalLine row={r} thermal={r.thermal} put={thermal.put} onPut={refresh} onFork={onFork} />}
                 {mine && !mine.busy && (
                   <p
                     data-testid="sim-part-firmware-error"

@@ -163,7 +163,7 @@ export function SheetPanel({
   // session has no layer panel, so this sits where that would.
   const style: React.CSSProperties = drag.pos
     ? { left: drag.pos.x, top: drag.pos.y }
-    : { right: 12, top: 56 };
+    : { right: "calc(12px + var(--viewer-chrome-right, 0px))", top: "max(56px, calc(12px + var(--viewer-chrome-top, 0px)))" };
 
   const single = (state?.sheets.length ?? 0) <= 1;
 
