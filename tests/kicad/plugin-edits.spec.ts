@@ -391,6 +391,47 @@ test.describe("Plugin edits (plugins 0023)", () => {
     expect(await nets(page, "R1")).toEqual(before);
   });
 
+  // A child sheet opened by itself is its own root. A symbol written for the project's hierarchy has no
+  // entry for that root, and KiCad saved the bare prefix as its Reference: "R" for R7 (staging 2026-12-01).
+  test("eeschema: a symbol written for another root keeps its number", async ({ page, testLogger }) => {
+    void testLogger;
+    await bootAndOpen(page, "/kicad/eeschema.html", "/home/kicad/documents/pluginroot.kicad_sch", SAMPLE_SCH, /pluginroot/i);
+    const ROOT = "/aaaaaaaa-1111-1111-1111-111111111111";
+    const A = "/99999999-0000-0000-0000-000000000001/99999999-0000-0000-0000-00000000000a";
+    const B = "/99999999-0000-0000-0000-000000000001/99999999-0000-0000-0000-00000000000b";
+    // The sheet is used twice in its project; the Reference text is the second use's number.
+    const child = (id: string, ref: string, other: string, value = "10k") =>
+      r1(value)
+        .replace(`(uuid "${R1}")`, `(uuid "${id}")`)
+        .replace('"Reference" "R1"', `"Reference" "${ref}"`)
+        .replace(/\(instances .*\)\)\)\)/, `(instances (project "board" (path "${A}" (reference "${other}") (unit 1)) (path "${B}" (reference "${ref}") (unit 1))))`);
+    const check = async (id: string, ref: string, other: string) => {
+      await expect.poll(() => blob(page, id), { timeout: 10000 }).toContain(`"Reference" "${ref}"`);
+      const text = (await blob(page, id))!.replace(/\s+/g, " ");
+      for (const [path, r] of [[A, other], [B, ref], [ROOT, ref]]) expect(text).toContain(`(path "${path}" (reference "${r}")`);
+    };
+
+    const PLACED = "bbbbbbbb-2222-2222-2222-222222222271";
+    expect(await edit(page, { label: "place", upsert: [{ sexpr: child(PLACED, "R7", "R17") }] })).toMatchObject({ status: "applied", added: [PLACED] });
+    await check(PLACED, "R7", "R17");
+    // Changed again, by text that still has no entry for this root.
+    expect(await edit(page, { label: "value", upsert: [{ sexpr: child(PLACED, "R7", "R17", "22k") }] })).toMatchObject({ status: "applied", changed: [PLACED] });
+    expect(await blob(page, PLACED)).toContain('"22k"');
+    await check(PLACED, "R7", "R17");
+
+    // The same from a collaborator.
+    const PEER = "bbbbbbbb-2222-2222-2222-222222222281";
+    const apply = (key: "added" | "changed", sexpr: string) =>
+      page.evaluate(({ key, sexpr }) => {
+        (window as unknown as Win).Module.kicadCollabApplyItems(JSON.stringify({ added: [], changed: [], removed: [], [key]: [{ sexpr }] }));
+      }, { key, sexpr });
+    await apply("added", child(PEER, "R8", "R18"));
+    await check(PEER, "R8", "R18");
+    await apply("changed", child(PEER, "R8", "R18", "33k"));
+    await expect.poll(() => blob(page, PEER), { timeout: 10000 }).toContain('"33k"');
+    await check(PEER, "R8", "R18");
+  });
+
   test("eeschema: a symbol's pins keep only their own ids, and a held pin holds its symbol", async ({ page, testLogger }) => {
     void testLogger;
     await bootAndOpen(page, "/kicad/eeschema.html", "/home/kicad/documents/pluginids.kicad_sch", SAMPLE_SCH, /pluginids/i);

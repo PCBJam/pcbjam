@@ -1913,6 +1913,72 @@ void relinkGroups( SCH_EDIT_FRAME* aFrame, const std::set<std::string>& aTouched
     }
 }
 
+// The number a placed symbol's text shows. The parsed symbol no longer knows it:
+// AddHierarchicalReference overwrites it with the first entry, and KiCad saves the entries sorted
+// by path.
+static wxString referenceText( const std::string& aSexpr )
+{
+    // Only a placed symbol has a lib_id; definitions in a (lib_symbols …) prelude do not.
+    const size_t sym = aSexpr.find( "(lib_id" );
+
+    if( sym == std::string::npos || aSexpr.find( "(lib_id", sym + 1 ) != std::string::npos )
+        return wxEmptyString;
+
+    const size_t name = aSexpr.find( "\"Reference\"", sym );
+    const size_t open = name == std::string::npos ? name : aSexpr.find( '"', name + 11 );
+    const size_t close = open == std::string::npos ? open : aSexpr.find( '"', open + 1 );
+
+    if( close == std::string::npos )
+        return wxEmptyString;
+
+    return wxString::FromUTF8( aSexpr.substr( open + 1, close - open - 1 ).c_str() );
+}
+
+
+// What KiCad does for every symbol when it loads a schematic (SCH_SHEET_PATH::
+// CheckForMissingSymbolInstances), for one that arrives later: an entry for each path its screen
+// is shown at. A child sheet opened by itself is its own root, which a symbol written for the
+// project's hierarchy has no entry for; KiCad then saves the bare prefix as its Reference ("C"
+// for C206). The entry is copied from the one with the number the item's own text shows, so the
+// number does not change; else from this project's, else the first.
+static void addMissingInstances( SCH_EDIT_FRAME* aFrame, SCH_SCREEN* aScreen, SCH_ITEM* aItem,
+                                 const std::string& aSexpr )
+{
+    if( !aScreen || aItem->Type() != SCH_SYMBOL_T )
+        return;
+
+    auto* sym = static_cast<SCH_SYMBOL*>( aItem );
+
+    // No entries at all: KiCad saves the Reference text as it is.
+    if( sym->GetInstances().empty() )
+        return;
+
+    const wxString project = aFrame->Prj().GetProjectName();
+    const wxString shown = referenceText( aSexpr );
+
+    for( const SCH_SHEET_PATH& path : aFrame->Schematic().Hierarchy() )
+    {
+        SCH_SYMBOL_INSTANCE instance;
+
+        if( path.LastScreen() != aScreen || sym->GetInstance( instance, path.Path() ) )
+            continue;
+
+        const std::vector<SCH_SYMBOL_INSTANCE>& all = sym->GetInstances();
+        auto source = std::find_if( all.begin(), all.end(),
+                [&]( const SCH_SYMBOL_INSTANCE& i ) { return i.m_Reference == shown; } );
+
+        if( source == all.end() )
+            source = std::find_if( all.begin(), all.end(),
+                    [&]( const SCH_SYMBOL_INSTANCE& i ) { return i.m_ProjectName == project; } );
+
+        instance = source == all.end() ? all.front() : *source;
+        instance.m_ProjectName = project;
+        instance.m_Path = path.Path();
+        sym->AddHierarchicalReference( instance );
+    }
+}
+
+
 void doApplyItems( SCH_EDIT_FRAME* aFrame, const json& aPayload )
 {
     if( !applyTargetsShownSheet( aFrame, aPayload ) )
@@ -2034,6 +2100,8 @@ void doApplyItems( SCH_EDIT_FRAME* aFrame, const json& aPayload )
 
                 if( LIB_SYMBOL* lib = findLib( sym ) )
                     sym->SetLibSymbol( lib );
+
+                addMissingInstances( aFrame, currentScreen( aFrame ), sym, sexpr );
             }
 
             SCH_ITEM* existing = resolveOnShown( aFrame, item->m_Uuid );
@@ -2333,6 +2401,7 @@ json doPluginEdit( SCH_EDIT_FRAME* aFrame, const json& aReq )
             held.push_back( id );
 
         freshChildIds( parsed, existing );
+        addMissingInstances( aFrame, screen, parsed, u.value( "sexpr", "" ) );
         upserts.push_back( { parsed, existing } );
     }
 
