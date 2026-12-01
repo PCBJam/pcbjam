@@ -12,6 +12,10 @@ import type { Tool } from "@pcbjam/shared";
  *
  * This module only holds the state, so the Session menu (the "Fork to edit"
  * row) and the dialog do not have to be wired through the editor component.
+ *
+ * It also holds the rule for what opens the dialog by itself. The locked editor
+ * reports every action it blocked ({@link BlockedReport}); {@link blockedMeans}
+ * says whether the visitor asked for an edit with it.
  */
 
 /** The boot payload's `forkOffer`. The three flags are hints: what would
@@ -97,15 +101,98 @@ export interface ForkOfferSession {
   tool?: Tool;
 }
 
+/** An action the locked editor blocked, as it reports it (the `blocked` editor event). */
+export interface BlockedReport {
+  /** KiCad's name of the action, e.g. `pcbnew.InteractiveRouter.SingleTrack`. */
+  name: string;
+  /** How the visitor asked for it. `none`: nobody named it (KiCad's own follow-up, or a gesture). */
+  source: "toolbar" | "menu" | "hotkey" | "none";
+  /** Something was selected at that moment. */
+  hasSelection: boolean;
+}
+
+/**
+ * Drags and double-clicks. The selection tools run these by themselves, so they
+ * arrive with no source; they mean an edit only when something is selected
+ * (a double-click on empty space or a drag of a selection box changes nothing).
+ */
+const GESTURES: ReadonlySet<string> = new Set([
+  "pcbnew.InteractiveMove.move",
+  "pcbnew.InteractiveRouter.Drag45Degree",
+  "pcbnew.InteractiveRouter.DragFreeAngle",
+  "pcbnew.InteractiveEdit.properties",
+  "eeschema.InteractiveMove.move",
+  "eeschema.InteractiveMove.drag",
+  "eeschema.InteractiveEdit.properties",
+]);
+
+/**
+ * Shortcuts that every editor knows by name (`common.`) and the editor on
+ * screen does nothing with: no tool of it handles the action, so the key does
+ * nothing in a session that may edit either. The lock reports the name before
+ * it is known whether anybody handles it. From KiCad's sources: the blocked
+ * `common.` actions that have a shortcut, by which editor's tools bind them.
+ */
+const NOT_IN_THIS_EDITOR: Record<"pcbnew" | "eeschema", ReadonlySet<string>> = {
+  // Find and Replace is the schematic's; the library tree is the library editors'.
+  pcbnew: new Set(["common.Interactive.findAndReplace", "common.Control.libraryTreeSearch"]),
+  eeschema: new Set(["common.Control.libraryTreeSearch"]),
+};
+
+/** Enter stands for a click of the mouse at the cursor, and a click edits nothing. */
+const NOT_AN_EDIT: ReadonlySet<string> = new Set(["common.Control.cursorClick"]);
+
+/**
+ * What a blocked action says about the visitor:
+ * - `ask`: a toolbar button or a menu item. Always the dialog.
+ * - `nudge`: a hotkey, a drag or a double-click. The dialog the first time, a
+ *   small hint once the visitor chose to keep viewing.
+ * - null: not the visitor's doing. KiCad's own actions carry no source. And one
+ *   engine holds both editors, so a key press also tries the other editor's
+ *   action for that key: only an action of the editor on screen (or a common
+ *   one that this editor handles) counts.
+ */
+export type BlockedMeaning = "ask" | "nudge" | null;
+
+export function blockedMeans(report: BlockedReport, tool: Tool | undefined): BlockedMeaning {
+  if (report.source === "toolbar" || report.source === "menu") return "ask";
+  const own = tool === "pcbnew" ? "pcbnew." : tool === "eeschema" ? "eeschema." : null;
+  if (!own) return null;
+  if (report.source === "hotkey") {
+    if (report.name.startsWith(own)) return "nudge";
+    if (!report.name.startsWith("common.")) return null;
+    return NOT_IN_THIS_EDITOR[tool as "pcbnew" | "eeschema"].has(report.name) || NOT_AN_EDIT.has(report.name)
+      ? null
+      : "nudge";
+  }
+  return report.hasSelection && report.name.startsWith(own) && GESTURES.has(report.name) ? "nudge" : null;
+}
+
 interface State {
   session: ForkOfferSession | null;
   open: boolean;
   /** A copy this session made and did not open: known here until the backend names a copy itself. */
   made?: ForkCopyRef;
+  /** The visitor closed the dialog once: hotkeys, drags and double-clicks only show the hint from then on. */
+  keptViewing: boolean;
+  /** The hint ("View only. Fork to edit.") is on screen. */
+  hint: boolean;
+  /**
+   * The safety net: a local change of the design was seen in this view-only
+   * session, so the view on screen is no longer the project. Every way out of
+   * the dialog except a finished fork then reloads the page.
+   */
+  tainted: boolean;
 }
 
-let state: State = { session: null, open: false };
+const NO_SESSION: State = { session: null, open: false, keptViewing: false, hint: false, tainted: false };
+
+let state: State = NO_SESSION;
 const listeners = new Set<() => void>();
+/** The last hotkey report: a menu report of the same action right after it is the same key press. */
+let lastHotkey: { name: string; at: number } | null = null;
+/** A menu shortcut is reported as a hotkey and, in the same key press, as a menu item. */
+const SAME_KEY_PRESS_MS = 250;
 
 function set(next: State): void {
   state = next;
@@ -121,24 +208,75 @@ function set(next: State): void {
  * that was cut short). Another key starts over, closed.
  */
 export function bindForkOffer(session: ForkOfferSession): void {
-  if (state.session?.key !== session.key) set({ session, open: false });
-  else set({ session, open: state.open, ...(state.made && !session.offer.copy ? { made: state.made } : {}) });
+  if (state.session?.key !== session.key) {
+    lastHotkey = null;
+    set({ ...NO_SESSION, session });
+    return;
+  }
+  const { made, ...rest } = state;
+  set({ ...rest, session, ...(made && !session.offer.copy ? { made } : {}) });
 }
 
 /** The session is over (the page left, or the offer was taken back). */
 export function endForkOffer(): void {
-  set({ session: null, open: false });
+  lastHotkey = null;
+  set(NO_SESSION);
 }
 
 /** Open the dialog. False when there is no offer. */
 export function openForkOffer(): boolean {
   if (!state.session) return false;
-  set({ ...state, open: true });
+  set({ ...state, open: true, hint: false });
   return true;
 }
 
+/** Close the dialog: the visitor keeps viewing. */
 export function closeForkOffer(): void {
-  if (state.open) set({ ...state, open: false });
+  if (state.open) set({ ...state, open: false, keptViewing: true });
+}
+
+/**
+ * The locked editor blocked an action. Opens the dialog or shows the hint when
+ * the visitor asked for an edit with it ({@link blockedMeans}); returns what it
+ * took the report for. One click or key press can report several times (every
+ * action a key is bound to, a drag at every mouse move): while the dialog is
+ * open, and while the hint is shown, further reports change nothing.
+ */
+export function reportBlocked(report: BlockedReport, now: number = Date.now()): BlockedMeaning {
+  const session = state.session;
+  if (!session) return null;
+  let means = blockedMeans(report, session.tool);
+  if (report.source === "hotkey") lastHotkey = { name: report.name, at: now };
+  else if (
+    report.source === "menu" &&
+    lastHotkey?.name === report.name &&
+    now - lastHotkey.at >= 0 &&
+    now - lastHotkey.at < SAME_KEY_PRESS_MS
+  ) {
+    // The key press was already counted as a hotkey: never a second, stronger answer.
+    means = blockedMeans({ ...report, source: "hotkey" }, session.tool);
+  }
+  if (!means || state.open) return means;
+  if (means === "ask" || !state.keptViewing) set({ ...state, open: true, hint: false });
+  else if (!state.hint) set({ ...state, hint: true });
+  return means;
+}
+
+/** The hint was shown long enough, or was clicked. */
+export function dismissForkHint(): void {
+  if (state.hint) set({ ...state, hint: false });
+}
+
+/**
+ * The safety net. The collab bindings saw a local change of the design in this
+ * view-only session (wasm/collab/local-change): some control got past the lock,
+ * and what is on screen is no longer the project. Offer the fork; the way back
+ * to the real project is a reload, which the dialog does when it is closed.
+ * Does nothing without an offer.
+ */
+export function noteLocalChange(): void {
+  if (!state.session || (state.tainted && state.open)) return;
+  set({ ...state, tainted: true, open: true, hint: false });
 }
 
 /** Whether `key` is still the session on screen. A fork that was started in
@@ -147,15 +285,81 @@ export function isForkOfferSession(key: string): boolean {
   return state.session?.key === key;
 }
 
+/** The session `key` made a copy and is about to load it. The copy is known from here on,
+ *  whatever becomes of the navigation; the dialog stays as it is. */
+export function rememberForkedCopy(key: string, copy: ForkCopyRef): void {
+  if (!isForkOfferSession(key)) return;
+  set({ ...state, made: { scope: copy.scope, slug: copy.slug, name: copy.name } });
+}
+
 /** The session `key` made a copy and stays in the viewer: close the dialog and
  *  remember the copy for the next time it opens. */
 export function noteForkedCopy(key: string, copy: ForkCopyRef): void {
   if (!isForkOfferSession(key)) return;
-  set({ ...state, open: false, made: { scope: copy.scope, slug: copy.slug, name: copy.name } });
+  set({ ...state, open: false, keptViewing: true, made: { scope: copy.scope, slug: copy.slug, name: copy.name } });
 }
 
 export function forkOfferState(): Readonly<State> {
   return state;
+}
+
+const leaving = new Set<() => void | Promise<void>>();
+
+/** How long the page waits for what ends at a leave before it leaves anyway. */
+export const LEAVING_WAIT_MS = 2000;
+
+/**
+ * `cb` is called right before the page leaves for the copy: after a fork that
+ * worked, and at a click on a link to the copy. What runs only in this tab (a
+ * live simulation, its sound) ends there and not a moment later, when the
+ * browser has the new page. A `cb` that answers with a promise is waited for:
+ * the page leaves when the run has ended, not when it was asked to. Returns
+ * the function that takes `cb` off.
+ */
+export function onForkLeaving(cb: () => void | Promise<void>): () => void {
+  leaving.add(cb);
+  return () => {
+    leaving.delete(cb);
+  };
+}
+
+/**
+ * The page is about to leave for the copy. Every listener is told at once, in
+ * this call. The promise is through when all of them are, or after `waitMs`:
+ * a run that does not end must not keep the visitor from the copy. A listener
+ * that throws or rejects stops nobody else, and the promise never rejects.
+ */
+export function forkLeaving(waitMs: number = LEAVING_WAIT_MS): Promise<void> {
+  const failed = (err: unknown): void => console.error("[fork-offer] leaving listener failed:", err);
+  const pending: Promise<unknown>[] = [];
+  for (const cb of [...leaving]) {
+    try {
+      const done = cb();
+      if (done && typeof done.then === "function") pending.push(Promise.resolve(done).catch(failed));
+    } catch (err) {
+      failed(err);
+    }
+  }
+  if (pending.length === 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, waitMs);
+    void Promise.all(pending).then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/**
+ * Load the copy at `url` in this tab, once what runs only here has ended
+ * ({@link forkLeaving}). `go` is the navigation (a test passes its own).
+ */
+export async function leaveForCopy(
+  url: string,
+  go: (url: string) => void = (u) => window.location.assign(u),
+): Promise<void> {
+  await forkLeaving();
+  go(url);
 }
 
 export function useForkOffer(): Readonly<State> {

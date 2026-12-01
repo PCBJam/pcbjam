@@ -92,7 +92,7 @@
     // under it. The exclusion is semantic, independent of the suspension
     // mechanism. The FIFO drains, in order, once kicadOpenFileBusy clears.
     MUTATOR_NAMES: [
-      "kicadSetChrome", "kicadSetReadOnly",
+      "kicadSetChrome", "kicadSetReadOnly", "kicadSetViewerLayout",
       "kicadCollabApply", "kicadCollabApplyItems",
       "kicadCollabSnapshot", "kicadCollabSnapshotItems",
       "kicadCollabPresenceStart", "kicadCollabSetRemote",

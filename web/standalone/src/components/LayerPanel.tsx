@@ -157,7 +157,10 @@ export function LayerPanel({
   // Default anchor: below the overlay-menu FAB (right-anchored, top 12 + 36 + gap).
   const style: React.CSSProperties = drag.pos
     ? { left: drag.pos.x, top: drag.pos.y }
-    : { right: "calc(12px + var(--plugin-sidebar-offset, 0px))", top: 56 };
+    : {
+        right: "calc(12px + var(--plugin-sidebar-offset, 0px) + var(--viewer-chrome-right, 0px))",
+        top: "max(56px, calc(12px + var(--viewer-chrome-top, 0px)))",
+      };
 
   return (
     <div

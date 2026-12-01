@@ -100,6 +100,12 @@ export interface LiveSessionOptions {
    * not run.
    */
   readFile?: (path: string) => Promise<Uint8Array | null>;
+  /**
+   * False in a session that cannot write (a view-only session runs a live simulation like
+   * any other): a run that lacks a chip's firmware names the file and does not say where to
+   * choose one.
+   */
+  canChoose?: boolean;
   /** One sentence for the user: why it did not start, or why it stopped. */
   onError: (text: string) => void;
   /**
@@ -306,6 +312,7 @@ export function createLiveSession(options: LiveSessionOptions): LiveSession {
   const { mod, reader, onError, onState } = options;
   const log = options.log ?? (() => {});
   const fileTimeoutMs = options.fileTimeoutMs ?? LIVE_FILE_TIMEOUT_MS;
+  const canChoose = options.canChoose ?? true;
   // A file of the project that never arrives must not keep a start waiting for ever.
   const readFile = options.readFile
     ? (path: string): Promise<Uint8Array | null> => {
@@ -536,7 +543,7 @@ export function createLiveSession(options: LiveSessionOptions): LiveSession {
         .sort((a, b) => b[0].length - a[0].length);
       // the chips that run firmware: the emulator from the library, the image from the project
       const chips = prepared.codeParts.some((p) => p.kind === "emulator")
-        ? await chipParts(prepared, { library: await reader.library(), readFile })
+        ? await chipParts(prepared, { library: await reader.library(), readFile, canChoose })
         : [];
       if (mine !== epoch) return;
       // each of them has a console, empty for this run

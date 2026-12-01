@@ -3,6 +3,7 @@ import * as Y from "yjs";
 import { docToFile, EMBEDDED_FILES_ROOM_BUDGET, fileToDoc, seedDocToY, yToDoc } from "@pcbjam/shared";
 import { EMBEDDED_TOO_LARGE_EVENT, type EmbeddedTooLargeDetail } from "./sync-limits";
 import { pcbHeaderAdapter, startLayoutSync, type HeaderModule, type HeaderWindow } from "./header-sync";
+import { setViewerLocalChangeListener, type LocalChangeKind } from "./local-change";
 
 const L2 = `(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))`;
 const L4 = `(layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))`;
@@ -149,7 +150,53 @@ describe("live board-header sync (proposal 21 WP4)", () => {
     na.edit(header({ layers: L4 }));
     await flush();
     expect(nb.mod.applied).toHaveLength(0);
-    expect(nb.win.kicadCollab?.onHeader).toBeUndefined();
+    // A viewer's own header change writes nothing either. It is only noted (the test below).
+    nb.edit(header({ title: "Mine" }));
+    await flush();
+    expect(docToFile(yToDoc(b))).not.toContain("Mine");
+    expect(na.mod.applied.join("")).not.toContain("Mine");
+  });
+
+  it("a read-only session notes its own header and embedded-data changes (fork on edit, the safety net)", () => {
+    const seen: LocalChangeKind[] = [];
+    const off = setViewerLocalChangeListener((kind) => seen.push(kind));
+    try {
+      const doc = new Y.Doc();
+      const initial = fileToDoc(board());
+      seedDocToY(initial, doc, "seed", "n");
+      const before = docToFile(yToDoc(doc));
+      const ro = nativeBoard(header());
+      const sync = startLayoutSync({
+        doc,
+        header: pcbHeaderAdapter(ro.mod),
+        win: ro.win,
+        baseline: initial,
+        embedded: true,
+        readOnly: true,
+      });
+      ro.edit(header({ title: "Mine" }));
+      ro.win.kicadCollab?.onEmbedded?.("/p/board.kicad_pcb", "(kicad_pcb (embedded_fonts yes))");
+      expect(seen).toEqual(["header", "embedded"]);
+      expect(docToFile(yToDoc(doc))).toBe(before);
+      expect(ro.mod.applied).toHaveLength(0);
+
+      // A sync that is closed (a sheet switch) leaves its two viewer hooks in place and they
+      // still report: until the next sheet is bound they are all the engine has. Nothing is written.
+      sync.destroy();
+      ro.edit(header({ title: "Late" }));
+      ro.win.kicadCollab?.onEmbedded?.("/p/board.kicad_pcb", "(kicad_pcb (embedded_fonts yes))");
+      expect(seen).toEqual(["header", "embedded", "header", "embedded"]);
+      expect(docToFile(yToDoc(doc))).toBe(before);
+      seen.length = 0;
+
+      // A writable session is not a viewer: its changes go to the room, not to this listener.
+      const rw = nativeBoard(header());
+      startLayoutSync({ doc: new Y.Doc(), header: pcbHeaderAdapter(rw.mod), win: rw.win, baseline: initial });
+      rw.edit(header({ title: "Theirs" }));
+      expect(seen).toHaveLength(0);
+    } finally {
+      off();
+    }
   });
 });
 
@@ -245,13 +292,17 @@ describe("live embedded fonts (fonts 0001, embedded_sync.h)", () => {
     });
   });
 
-  it("is off unless asked for, and off for a read-only session", () => {
+  it("is off unless asked for, and writes nothing for a read-only session", () => {
     const off = nativeBoard(header());
     startLayoutSync({ doc: new Y.Doc(), header: pcbHeaderAdapter(off.mod), win: off.win });
     expect(off.win.kicadCollab?.onEmbedded).toBeUndefined();
+    // A viewer has a listener that only notes the change (the safety net of fork on edit).
     const ro = nativeBoard(header());
-    startLayoutSync({ doc: new Y.Doc(), header: pcbHeaderAdapter(ro.mod), win: ro.win, embedded: true, readOnly: true });
-    expect(ro.win.kicadCollab?.onEmbedded).toBeUndefined();
+    const doc = new Y.Doc();
+    const before = Y.encodeStateAsUpdate(doc);
+    startLayoutSync({ doc, header: pcbHeaderAdapter(ro.mod), win: ro.win, embedded: true, readOnly: true });
+    ro.win.kicadCollab?.onEmbedded?.("/p/board.kicad_pcb", "(kicad_pcb (embedded_fonts yes))");
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
   });
 
   it("destroy unregisters the hook", () => {

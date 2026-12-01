@@ -845,7 +845,7 @@ describe("live session: a chip that runs firmware", () => {
   IMAGE.set([0xe9, 3, 2, 0x2f]);
   IMAGE[12] = 0x05;
 
-  function start(readFile?: (path: string) => Promise<Uint8Array | null>) {
+  function start(readFile?: (path: string) => Promise<Uint8Array | null>, canChoose?: boolean) {
     const mod: SimSymbolsModule & ToolbarButtonModule = { kicadSimSymbols: () => "{}", kicadSimNetlist: () => "{}", kicadSchToolbarButton: () => true };
     const engine = { start: vi.fn(async (_circuit: LiveCircuit) => {}), stop: vi.fn(async () => {}), frame: vi.fn(async () => frame()), dispose: vi.fn() };
     const errors: string[] = [];
@@ -853,6 +853,7 @@ describe("live session: a chip that runs firmware", () => {
       mod,
       reader: { prepare: async () => chip(), library } as unknown as SimPartsReader,
       readFile,
+      canChoose,
       onError: (text) => errors.push(text),
       createEngine: () => engine as unknown as LiveEngine,
     });
@@ -1098,6 +1099,16 @@ describe("live session: a chip that runs firmware", () => {
     expect(errors[0]).toBe(
       'Live simulation did not start: U1 needs its firmware: the project has no file "firmware.bin". Choose the file on the chip\'s line in the Simulation parts list (Session menu)',
     );
+    expect(engine.start).not.toHaveBeenCalled();
+    expect(session.state).toBe("idle");
+    session.dispose();
+  });
+
+  it("names the missing firmware file to a session that cannot write, without the advice to choose one", async () => {
+    const { mod, engine, errors, session } = start(async () => null, false);
+    mod.onHostToolbarButton!(LIVE_BUTTON_ID);
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0]).toBe('Live simulation did not start: U1 needs its firmware: the project has no file "firmware.bin"');
     expect(engine.start).not.toHaveBeenCalled();
     expect(session.state).toBe("idle");
     session.dispose();

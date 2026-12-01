@@ -34,6 +34,7 @@ import {
 import type * as Y from "yjs";
 import { clog, cwarn } from "./debug";
 import { notifyEmbeddedTooLarge } from "./sync-limits";
+import { viewerLocalChange } from "./local-change";
 
 export const PCB_HEADER_HEADS: ReadonlySet<string> = new Set([
   "general",
@@ -378,6 +379,16 @@ export function startLayoutSync(opts: {
     layout.observe(onLayout);
   }
 
+  // A viewer has no live header in either direction. The engine still says when the local
+  // header changed, and for a viewer that means a control got past the lock (fork on edit,
+  // the safety net): the report is noted and nothing is written. The two viewer hooks stay
+  // after destroy(), until the next sync puts its own in their place: between two sheets
+  // (the switch waits for the room) the session is as locked as before, and a report then
+  // must not go nowhere. Showing another sheet is not reported by the engine.
+  const onViewerHeader = (): void => viewerLocalChange("header");
+  const viewerHeader = opts.readOnly === true && opts.header !== undefined;
+  if (viewerHeader) win.kicadCollab = { ...win.kicadCollab, onHeader: onViewerHeader };
+
   const onEmbedded = (absPath: string, text: string): void => {
     if (destroyed) return;
     try {
@@ -388,6 +399,10 @@ export function startLayoutSync(opts: {
   };
   const embedded = !opts.readOnly && !!opts.embedded;
   if (embedded) win.kicadCollab = { ...win.kicadCollab, onEmbedded };
+
+  const onViewerEmbedded = (): void => viewerLocalChange("embedded");
+  const viewerEmbedded = opts.readOnly === true && !!opts.embedded;
+  if (viewerEmbedded) win.kicadCollab = { ...win.kicadCollab, onEmbedded: onViewerEmbedded };
 
   return {
     syncFromSave(fileDoc, docPath) {
@@ -408,6 +423,7 @@ export function startLayoutSync(opts: {
       if (embedded && win.kicadCollab?.onEmbedded === onEmbedded) {
         win.kicadCollab = { ...win.kicadCollab, onEmbedded: undefined };
       }
+      // The viewer hooks stay (see onViewerHeader).
     },
   };
 }

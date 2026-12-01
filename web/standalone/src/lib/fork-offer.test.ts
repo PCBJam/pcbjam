@@ -1,15 +1,25 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   bindForkOffer,
+  blockedMeans,
   closeForkOffer,
+  dismissForkHint,
   endForkOffer,
+  forkLeaving,
+  leaveForCopy,
+  LEAVING_WAIT_MS,
+  rememberForkedCopy,
   forkOfferApplies,
   forkOfferState,
   forkSessionKey,
   isForkOfferSession,
   noteForkedCopy,
+  noteLocalChange,
+  onForkLeaving,
   openForkOffer,
   readForkOffer,
+  reportBlocked,
+  type BlockedReport,
 } from "./fork-offer";
 
 const OFFER = { storageFull: false, privateLimit: false, needsUsername: false };
@@ -97,7 +107,7 @@ describe("the offer of the session", () => {
 
     openForkOffer();
     endForkOffer();
-    expect(forkOfferState()).toEqual({ session: null, open: false });
+    expect(forkOfferState()).toEqual({ session: null, open: false, keptViewing: false, hint: false, tainted: false });
     expect(isForkOfferSession(ALICE.key)).toBe(false);
   });
 
@@ -136,10 +146,263 @@ describe("the offer of the session", () => {
     // Bob signed in in another tab; this page fetched its payload again.
     const BOB = { ...ALICE, key: "u-bob:p-1:" };
     bindForkOffer(BOB);
-    expect(forkOfferState()).toEqual({ session: BOB, open: false });
+    expect(forkOfferState()).toEqual({ session: BOB, open: false, keptViewing: false, hint: false, tainted: false });
     // An answer for Alice's fork that arrives now belongs to nobody.
     expect(isForkOfferSession(ALICE.key)).toBe(false);
     noteForkedCopy(ALICE.key, COPY);
     expect(forkOfferState().made).toBeUndefined();
+  });
+});
+
+const blocked = (name: string, source: BlockedReport["source"], hasSelection = false): BlockedReport => ({
+  name,
+  source,
+  hasSelection,
+});
+
+describe("blockedMeans", () => {
+  it("takes a toolbar button and a menu item for a request, always", () => {
+    expect(blockedMeans(blocked("pcbnew.InteractiveRouter.SingleTrack", "toolbar"), "pcbnew")).toBe("ask");
+    expect(blockedMeans(blocked("common.Control.save", "menu"), "eeschema")).toBe("ask");
+    // File > Open Recent has no action of its own; the layout reports it under this name.
+    expect(blockedMeans(blocked("pcbjam.recentFiles.open", "menu"), "pcbnew")).toBe("ask");
+  });
+
+  it("counts a hotkey only for the editor on screen", () => {
+    // "x" in the PCB editor tries the schematic's mirror too: one engine holds both editors.
+    expect(blockedMeans(blocked("pcbnew.InteractiveRouter.SingleTrack", "hotkey"), "pcbnew")).toBe("nudge");
+    expect(blockedMeans(blocked("eeschema.InteractiveEdit.mirrorH", "hotkey"), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("eeschema.InteractiveDrawing.placeJunction", "hotkey"), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("common.Interactive.paste", "hotkey"), "eeschema")).toBe("nudge");
+    expect(blockedMeans(blocked("common.Interactive.paste", "hotkey"), undefined)).toBeNull();
+  });
+
+  it("does not count a shared shortcut that the editor on screen does nothing with", () => {
+    // Ctrl+Alt+F is Find and Replace, which only the schematic editor has.
+    expect(blockedMeans(blocked("common.Interactive.findAndReplace", "hotkey"), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("common.Interactive.findAndReplace", "hotkey"), "eeschema")).toBe("nudge");
+    // Ctrl+L searches the library tree of the library editors.
+    expect(blockedMeans(blocked("common.Control.libraryTreeSearch", "hotkey"), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("common.Control.libraryTreeSearch", "hotkey"), "eeschema")).toBeNull();
+    // Enter is a click at the cursor: not an edit in either editor.
+    expect(blockedMeans(blocked("common.Control.cursorClick", "hotkey"), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("common.Control.cursorClick", "hotkey"), "eeschema")).toBeNull();
+    // The schematic's own menu row still asks.
+    expect(blockedMeans(blocked("common.Interactive.findAndReplace", "menu"), "eeschema")).toBe("ask");
+  });
+
+  it("takes a drag or a double-click for a request only with a selection", () => {
+    expect(blockedMeans(blocked("pcbnew.InteractiveMove.move", "none", true), "pcbnew")).toBe("nudge");
+    expect(blockedMeans(blocked("pcbnew.InteractiveMove.move", "none", false), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("eeschema.InteractiveEdit.properties", "none", true), "eeschema")).toBe("nudge");
+    expect(blockedMeans(blocked("eeschema.InteractiveMove.drag", "none", true), "pcbnew")).toBeNull();
+  });
+
+  it("ignores what KiCad runs by itself", () => {
+    expect(blockedMeans(blocked("common.Control.refreshPreview", "none", true), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("pcbnew.Control.repairBoard", "none"), "pcbnew")).toBeNull();
+    expect(blockedMeans(blocked("common.Control.updateUnits", "none", true), "eeschema")).toBeNull();
+  });
+});
+
+describe("what a blocked action does to the offer", () => {
+  const PCB = {
+    key: "u-alice:p-1:",
+    offer: OFFER,
+    source: { scope: "alice", slug: "blinky" },
+    path: "blinky.kicad_pcb",
+    tool: "pcbnew" as const,
+  };
+  const ROUTE = "pcbnew.InteractiveRouter.SingleTrack";
+
+  it("does nothing without an offer", () => {
+    expect(reportBlocked(blocked(ROUTE, "toolbar"))).toBeNull();
+    noteLocalChange();
+    expect(forkOfferState()).toMatchObject({ session: null, open: false, tainted: false });
+  });
+
+  it("opens the dialog for a button, a hotkey and a drag, and counts one input once", () => {
+    bindForkOffer(PCB);
+    expect(reportBlocked(blocked(ROUTE, "toolbar"))).toBe("ask");
+    expect(forkOfferState().open).toBe(true);
+    closeForkOffer();
+
+    endForkOffer();
+    bindForkOffer(PCB);
+    // One key press reports every action the key is bound to, twice.
+    expect(reportBlocked(blocked("eeschema.InteractiveEdit.mirrorH", "hotkey"))).toBeNull();
+    expect(forkOfferState().open).toBe(false);
+    expect(reportBlocked(blocked(ROUTE, "hotkey"))).toBe("nudge");
+    expect(forkOfferState().open).toBe(true);
+    const opened = forkOfferState();
+    reportBlocked(blocked(ROUTE, "hotkey"));
+    expect(forkOfferState()).toBe(opened);
+
+    endForkOffer();
+    bindForkOffer(PCB);
+    expect(reportBlocked(blocked("pcbnew.InteractiveMove.move", "none", true))).toBe("nudge");
+    expect(forkOfferState().open).toBe(true);
+  });
+
+  it("shows only the hint for hotkeys and drags after Keep viewing; buttons still open the dialog", () => {
+    bindForkOffer(PCB);
+    reportBlocked(blocked(ROUTE, "hotkey"));
+    closeForkOffer();
+    expect(forkOfferState()).toMatchObject({ open: false, keptViewing: true, hint: false });
+
+    reportBlocked(blocked(ROUTE, "hotkey"));
+    expect(forkOfferState()).toMatchObject({ open: false, hint: true });
+    // A drag reports at every mouse move: the hint is set once.
+    const hinted = forkOfferState();
+    reportBlocked(blocked("pcbnew.InteractiveMove.move", "none", true));
+    expect(forkOfferState()).toBe(hinted);
+    dismissForkHint();
+    expect(forkOfferState().hint).toBe(false);
+
+    reportBlocked(blocked("pcbnew.InteractiveMove.move", "none", true));
+    expect(forkOfferState().hint).toBe(true);
+    // The Route menu's item for the same action, clicked a while after the key press.
+    reportBlocked(blocked(ROUTE, "menu"), Date.now() + 5000);
+    expect(forkOfferState()).toMatchObject({ open: true, hint: false });
+  });
+
+  it("takes a menu shortcut for one key press, not for a key press and a menu click", () => {
+    bindForkOffer(PCB);
+    openForkOffer();
+    closeForkOffer();
+    // Ctrl+X: the hotkey, and in the same key press the Edit menu's Cut.
+    expect(reportBlocked(blocked("common.Interactive.cut", "hotkey"), 1000)).toBe("nudge");
+    expect(reportBlocked(blocked("common.Interactive.cut", "menu"), 1004)).toBe("nudge");
+    expect(forkOfferState()).toMatchObject({ open: false, hint: true });
+    // Edit > Cut clicked later is a menu item again.
+    expect(reportBlocked(blocked("common.Interactive.cut", "menu"), 3000)).toBe("ask");
+    expect(forkOfferState().open).toBe(true);
+  });
+
+  it("keeps Keep viewing for the same session only", () => {
+    bindForkOffer(PCB);
+    openForkOffer();
+    closeForkOffer();
+    bindForkOffer({ ...PCB, offer: { ...OFFER, privateLimit: true } });
+    expect(forkOfferState().keptViewing).toBe(true);
+    bindForkOffer({ ...PCB, key: "u-bob:p-1:" });
+    expect(forkOfferState()).toMatchObject({ keptViewing: false, hint: false, tainted: false, open: false });
+  });
+
+  it("opens the dialog on a local change and remembers it past Keep viewing", () => {
+    bindForkOffer(PCB);
+    openForkOffer();
+    closeForkOffer();
+    noteLocalChange();
+    expect(forkOfferState()).toMatchObject({ open: true, tainted: true });
+    const open = forkOfferState();
+    noteLocalChange();
+    expect(forkOfferState()).toBe(open);
+    // The dialog reloads the page on the way out; the store only keeps the fact.
+    closeForkOffer();
+    expect(forkOfferState()).toMatchObject({ open: false, tainted: true });
+    noteLocalChange();
+    expect(forkOfferState().open).toBe(true);
+  });
+
+  it("marks a copy made in the dialog as Keep viewing too", () => {
+    bindForkOffer(PCB);
+    openForkOffer();
+    noteForkedCopy(PCB.key, { scope: "alice", slug: "blinky-2", name: "Blinky" });
+    expect(forkOfferState()).toMatchObject({ open: false, keptViewing: true });
+  });
+});
+
+describe("leaving for the copy", () => {
+  it("tells every listener once per leave, and none that was taken off", () => {
+    const run: string[] = [];
+    const offA = onForkLeaving(() => void run.push("a"));
+    const offB = onForkLeaving(() => void run.push("b"));
+    void forkLeaving();
+    expect(run).toEqual(["a", "b"]);
+    offA();
+    void forkLeaving();
+    expect(run).toEqual(["a", "b", "b"]);
+    offB();
+    void forkLeaving();
+    expect(run).toEqual(["a", "b", "b"]);
+  });
+
+  it("a listener that throws does not keep the others from ending what they run", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const run: string[] = [];
+    const offA = onForkLeaving(() => {
+      throw new Error("no");
+    });
+    const offB = onForkLeaving(() => void run.push("b"));
+    try {
+      void forkLeaving();
+      expect(run).toEqual(["b"]);
+      expect(error).toHaveBeenCalledTimes(1);
+    } finally {
+      offA();
+      offB();
+      error.mockRestore();
+    }
+  });
+
+  // A live simulation's stop is through when its engine answered, which is later than the
+  // moment the Stop was asked for (the button's state changes at once).
+  it("loads the copy only after a listener's stop is through", async () => {
+    let stopped!: () => void;
+    const off = onForkLeaving(() => new Promise<void>((resolve) => (stopped = resolve)));
+    const went: string[] = [];
+    try {
+      const leaving = leaveForCopy("/p/me/copy/edit", (url) => went.push(url));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(went).toEqual([]);
+      stopped();
+      await leaving;
+      expect(went).toEqual(["/p/me/copy/edit"]);
+    } finally {
+      off();
+    }
+  });
+
+  it("leaves anyway when a stop does not end, and when one fails", async () => {
+    vi.useFakeTimers();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const offA = onForkLeaving(() => new Promise<void>(() => {}));
+    const offB = onForkLeaving(() => Promise.reject(new Error("no worker")));
+    const went: string[] = [];
+    try {
+      const leaving = leaveForCopy("/copy", (url) => went.push(url));
+      await vi.advanceTimersByTimeAsync(LEAVING_WAIT_MS - 1);
+      expect(went).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await leaving;
+      expect(went).toEqual(["/copy"]);
+      expect(error).toHaveBeenCalledTimes(1);
+    } finally {
+      offA();
+      offB();
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves at once when nothing has to end", async () => {
+    const went: string[] = [];
+    await leaveForCopy("/copy", (url) => went.push(url));
+    expect(went).toEqual(["/copy"]);
+  });
+
+  it("knows the copy before the page leaves for it, and leaves the dialog as it is", () => {
+    const session = { key: "u1|p1|", offer: OFFER, source: { scope: "o", slug: "p" }, tool: "pcbnew" as const };
+    bindForkOffer(session);
+    openForkOffer();
+    rememberForkedCopy("u1|p1|", { scope: "me", slug: "p-copy", name: "P copy" });
+    expect(forkOfferState().open).toBe(true);
+    expect(forkOfferState().keptViewing).toBe(false);
+    expect(forkOfferState().made).toEqual({ scope: "me", slug: "p-copy", name: "P copy" });
+    // Another session's late answer changes nothing.
+    rememberForkedCopy("u2|p1|", { scope: "x", slug: "y", name: "Z" });
+    expect(forkOfferState().made?.slug).toBe("p-copy");
   });
 });

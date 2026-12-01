@@ -254,6 +254,9 @@ describe("chipParts", () => {
       .rejects.toThrow('U1 needs its firmware: the project has no file "firmware.bin". Choose the file on the chip\'s line in the Simulation parts list (Session menu)');
     await expect(chipParts(run([placed("U1", [], "")]), { ...opts, readFile: async () => null }))
       .rejects.toThrow("U1 needs its firmware: no file is chosen for it. Choose the file on the chip's line in the Simulation parts list (Session menu)");
+    // a session that cannot write is told the file, and not where to choose one
+    const viewOnly = await chipParts(one, { ...opts, readFile: async () => null, canChoose: false }).catch((e: Error) => e.message);
+    expect(viewOnly).toBe('U1 needs its firmware: the project has no file "firmware.bin"');
     await expect(chipParts(one, { ...opts, readFile: async () => new Uint8Array(0) }))
       .rejects.toThrow('U1: the firmware file "firmware.bin" is empty');
     await expect(chipParts(one, opts)).rejects.toThrow("U1: a chip with firmware can only run in a project");

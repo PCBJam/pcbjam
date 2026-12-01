@@ -118,7 +118,7 @@ export function SelectionInspector({
   // pointer-events-none anyway).
   const style: React.CSSProperties = drag.pos
     ? { left: drag.pos.x, top: drag.pos.y }
-    : { left: 12, top: 12 };
+    : { left: "calc(12px + var(--viewer-chrome-left, 0px))", top: "calc(12px + var(--viewer-chrome-top, 0px))" };
 
   return (
     <div

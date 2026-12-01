@@ -120,6 +120,11 @@ export interface ChipPartsOptions {
   library: Pick<SimLibrary, "emulator" | "emulatorFile">;
   /** One file of the project by its path, or null when the project has no such file. */
   readFile?: (path: string) => Promise<Uint8Array | null>;
+  /**
+   * False in a session that cannot write: a chip without its firmware is still named with its
+   * file, and the sentence leaves out where a file is chosen, because this user cannot choose one.
+   */
+  canChoose?: boolean;
   /** For tests: gives a script's text an address a Worker can load it from. */
   scriptUrl?: (text: string) => string;
 }
@@ -144,7 +149,7 @@ function cannotRun(problems: string[], choose: boolean): Error {
  * model asks for. Rejects with a sentence for the user about every chip that cannot run:
  * no firmware file, an emulator this app does not run.
  */
-export async function chipParts(run: Run, { library, readFile, scriptUrl = defaultScriptUrl }: ChipPartsOptions): Promise<{ name: string; bytes: Uint8Array }[]> {
+export async function chipParts(run: Run, { library, readFile, canChoose = true, scriptUrl = defaultScriptUrl }: ChipPartsOptions): Promise<{ name: string; bytes: Uint8Array }[]> {
   // Two chips with the same firmware read the file once; the same for an emulator's files.
   const images = new Map<string, Promise<Uint8Array | null>>();
   const image = (name: string): Promise<Uint8Array | null> => {
@@ -209,7 +214,7 @@ export async function chipParts(run: Run, { library, readFile, scriptUrl = defau
     const files = await extra(emulator, digital.files ?? {});
     out.push({ name: code.name, bytes: packPart(emulatorPackage(emulator, kind, digital, chip, firmware, await program(emulator, kind), files)) });
   }
-  if (problems.length) throw cannotRun(problems, choose);
+  if (problems.length) throw cannotRun(problems, choose && canChoose);
   return out;
 }
 

@@ -145,10 +145,15 @@ import { fetchDocPreload, fetchFileBytes } from "@/lib/api";
 import { SourceChip } from "@/components/SourceChip";
 import { isMobileMode } from "@/lib/mobile-mode";
 import {
+  getChromeHidden,
   isChromeToggleHotkey,
   toggleChromeHidden,
   useChromeHidden,
 } from "@/lib/chrome-visibility";
+import { noteLocalChange, onForkLeaving, openForkOffer } from "@/lib/fork-offer";
+import { setViewerLocalChangeListener } from "@/wasm/collab/local-change";
+import { glCanvasRect } from "@/wasm/canvas-coords";
+import { settleViewerChrome, type ViewerChromeModule } from "@/components/wasm-tool/viewer-chrome";
 import { recordFatalLog, showFatalScreen } from "@/wasm/fatal-screen";
 import { WasmErrorBoundary } from "@/components/wasm-tool/WasmErrorBoundary";
 import { BootOverlay } from "@/components/wasm-tool/BootOverlay";
@@ -249,6 +254,10 @@ function frontTab(id: string): void {
 /** The release whose toast this browser has shown (What's new, on a narrow window). */
 const WHATS_NEW_TOAST_KEY = "pcbjam:whats-new-toast";
 
+/** What the engine shows of KiCad's own interface: all of it, the canvas alone, or the
+ *  viewer layout of a fork-offer session (toolbars, menu bar and status bar; side panels closed). */
+type ChromeLayout = "full" | "hidden" | "viewer";
+
 export function WasmTool({
   tool,
   slug,
@@ -270,6 +279,7 @@ export function WasmTool({
   libScoped = false,
   sourceDescriptor,
   readOnly = false,
+  forkOffer = false,
   commentAccess,
   onChangeMobileMode,
   onUseMobileLayout,
@@ -369,6 +379,14 @@ export function WasmTool({
    */
   readOnly?: boolean;
   /**
+   * Fork on edit (project-page 0006): this view-only session has the fork
+   * offer. It then shows KiCad's toolbars, menu bar and status bar (the
+   * engine's viewer layout: side panels closed, editing controls greyed out),
+   * and a blocked action offers the fork. Without it, or when the layout is
+   * not confirmed at boot, the session is the canvas-only viewer.
+   */
+  forkOffer?: boolean;
+  /**
    * Comment capability (comments-ux 0003; lib/read-only-mode
    * resolveCommentAccess): "write" (default for editors), "comment" (a
    * read-only session that writes comments over the REST comment-op route),
@@ -449,7 +467,27 @@ export function WasmTool({
   const chromeHidden = useChromeHidden();
   // Read-only sessions force-hide the chrome without touching the module-global
   // toggle state (SPA-navigating away keeps normal behavior elsewhere).
+  // Since fork on edit this says two things that used to be one. This one: the
+  // shell's floating viewer panels (layers, sheets, inspector) stand in for
+  // KiCad's side panels. True for every viewer, also the one with toolbars:
+  // KiCad's side panels stay closed there.
   const effectiveChromeHidden = readOnly || chromeHidden;
+  // The other one: what the engine shows of KiCad's own interface.
+  // "viewer" is the fork-offer session whose boot confirmed the viewer layout
+  // (settleViewerChrome); a locked session never gets "full".
+  const [viewerToolbars, setViewerToolbars] = React.useState(false);
+  // The engine gave the viewer layout up (it could not put it back) and shows
+  // the canvas alone: for the rest of this session the toolbars stay away.
+  const viewerLayoutLostRef = React.useRef(false);
+  const chromeLayout: ChromeLayout = readOnly
+    ? viewerToolbars
+      ? "viewer"
+      : "hidden"
+    : chromeHidden
+      ? "hidden"
+      : "full";
+  // What the engine was last told (null: nothing yet, the frame is as KiCad built it).
+  const appliedRef = React.useRef<ChromeLayout | null>(null);
   const driftRef = React.useRef<{ stop(): void } | null>(null);
   const presenceRef = React.useRef<PresenceHandle | null>(null);
   const presenceBridgeRef = React.useRef<{ destroy(): void; refresh?: () => void } | null>(null);
@@ -615,6 +653,12 @@ export function WasmTool({
   // bound collab doc (pcbnew: the board room; eeschema: the ACTIVE sheet's
   // room, re-pointed on navigation). Null without a doc room (?collab=0).
   const [panelDoc, setPanelDoc] = React.useState<Y.Doc | null>(null);
+  // Test/debug handle (mirrors __pcbjamComments): the shared document of the board or sheet
+  // on screen. The fork-on-edit e2e counts this tab's own transactions on it: a view-only
+  // session makes none.
+  React.useEffect(() => {
+    (window as { __pcbjamCollabDoc?: unknown }).__pcbjamCollabDoc = panelDoc;
+  }, [panelDoc]);
   // A tour's Back restores the same room's document (overlay/tours/checkpoints.ts).
   React.useEffect(() => {
     setTourDoc(panelDoc);
@@ -2233,6 +2277,25 @@ export function WasmTool({
         // that mechanism out; one that stops before it does not.
         await waitForWxUi(win);
         append(mark("ui:ready"));
+        // Fork on edit: settle what this view-only session shows of KiCad's
+        // interface while the boot cover is still up. The toolbars only with
+        // the collab binding attached (its local-change reports are the safety
+        // net) and in a window that does not start with its interface hidden.
+        // Not confirmed either way: the boot fails, like a lock that did not apply.
+        if (readOnly && forkOffer && (tool === "pcbnew" || tool === "eeschema")) {
+          // "Attached" is the binding itself. A schematic has a manager of its sheets' rooms
+          // from the start, and that alone listens to nothing: the sheet on screen has to be bound.
+          const bound = sheetManagerRef.current ? !!sheetManagerRef.current.active() : !!collabHandleRef.current;
+          const chrome = await settleViewerChrome(win.Module as ViewerChromeModule | undefined, {
+            toolbars: bound && !getChromeHidden(),
+            log: append,
+          });
+          if (disposedRef.current) return;
+          const toolbars = chrome === "toolbars" && !viewerLayoutLostRef.current;
+          // A layout the engine gave up meanwhile is hidden already; the effect below confirms it.
+          appliedRef.current = toolbars ? "viewer" : chrome === "toolbars" ? null : "hidden";
+          setViewerToolbars(toolbars);
+        }
         // libs 0028 8.3: once the JS side has every symbol library's rows, let
         // the wasm side pull them in, in short background steps.
         void libIndexPrepared.then((prepared) => {
@@ -2376,6 +2439,8 @@ export function WasmTool({
       mod: simPartsMod,
       reader: simParts,
       readFile: readProjectFile,
+      // a view-only session runs like any other, and is not told where to choose a file
+      canChoose: !readOnly,
       onError: (text) => toast.error(text, { duration: 15_000, testId: "live-sim-error" }),
       onNote: (text, about) =>
         about === "chip"
@@ -2412,7 +2477,18 @@ export function WasmTool({
       setLiveState("idle");
       setLiveReport(null);
     };
-  }, [simPartsMod, simParts, append, readProjectFile]);
+  }, [simPartsMod, simParts, append, readProjectFile, readOnly]);
+  // Fork on edit (project-page 0006, D10): the page leaves for the visitor's copy. The run
+  // of this tab ends there, so the copy opens with nothing running and no sound plays on
+  // while the browser loads it. The page waits for the stop (the engine's own answer, not
+  // the button's state) before it leaves. A fork that is cancelled or fails leaves the run alone.
+  React.useEffect(() => {
+    if (!liveSession) return;
+    return onForkLeaving(() => {
+      append("[live-sim] the page leaves for the fork: the run ends");
+      return liveSession.stop();
+    });
+  }, [liveSession, append]);
   const liveLayerLog = React.useCallback((msg: string) => append(`[live-sim] ${msg}`), [append]);
   // A chip's firmware on its line of the Simulation parts list (wasm/chip-firmware.ts):
   // which file it runs, whether the project has it, and "Choose file...". The picked file
@@ -2568,22 +2644,25 @@ export function WasmTool({
   // this same commit, and a passive effect would let one frame of full chrome
   // paint on mobile. appliedRef skips the initial "shown" apply — never
   // relayout a frame this component never hid.
-  const appliedRef = React.useRef<boolean | null>(null);
+  // The viewer layout ("viewer") is never applied from here: the boot applied
+  // and confirmed it before `ready` (settleViewerChrome), and this effect must
+  // not answer it with kicadSetChrome, which would end it.
   React.useLayoutEffect(() => {
     if (!setChromeFn) return;
-    if (appliedRef.current === effectiveChromeHidden) return;
-    if (appliedRef.current === null && !effectiveChromeHidden) return;
+    if (appliedRef.current === chromeLayout) return;
+    if (appliedRef.current === null && chromeLayout === "full") return;
+    if (chromeLayout === "viewer") return;
 
     const apply = () => {
       try {
-        return setChromeFn(!effectiveChromeHidden) === true;
+        return setChromeFn(chromeLayout === "full") === true;
       } catch (err) {
         append(`[chrome] kicadSetChrome failed: ${String(err)}`);
         return true; // don't retry a throwing binding
       }
     };
     if (apply()) {
-      appliedRef.current = effectiveChromeHidden;
+      appliedRef.current = chromeLayout;
       return;
     }
     // The editor frame can lag `ready` (waitForWxUi falls through after 25 s)
@@ -2591,20 +2670,103 @@ export function WasmTool({
     const t0 = Date.now();
     const tick = window.setInterval(() => {
       if (apply()) {
-        appliedRef.current = effectiveChromeHidden;
+        appliedRef.current = chromeLayout;
         window.clearInterval(tick);
       } else if (Date.now() - t0 > 30_000) {
         window.clearInterval(tick);
       }
     }, 300);
     return () => window.clearInterval(tick);
-  }, [setChromeFn, effectiveChromeHidden, append]);
+  }, [setChromeFn, chromeLayout, append]);
+
+  // The engine checks the viewer layout by itself (a message strip of KiCad
+  // can come up at any time) and puts it back. When it cannot, it shows the
+  // canvas alone and says so here: the page follows, so that it never shows
+  // toolbars the engine does not vouch for. A session whose engine could not
+  // even hide its interface ends like a lock that did not apply.
+  React.useEffect(() => {
+    const onLost = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ hidden?: boolean; faults?: string }>).detail;
+      append(`[viewer-chrome] the engine gave the viewer layout up (${detail?.faults || "no reason given"}): canvas only`);
+      viewerLayoutLostRef.current = true;
+      setViewerToolbars(false);
+      if (detail?.hidden !== true) {
+        setStatus("Error: the view-only layout did not hold");
+        setFatal("the view-only layout did not hold");
+      }
+    };
+    window.addEventListener("pcbjam:viewer-layout-lost", onLost);
+    return () => window.removeEventListener("pcbjam:viewer-layout-lost", onLost);
+  }, [append]);
+
+  // The toolbars belong to the fork offer. An offer that goes away in a
+  // running session (the visitor signed out in another tab; the page fetches
+  // its payload again on every return to this one) takes them along: the
+  // engine goes back to the canvas alone, as for every other viewer. The other
+  // way round, an offer that arrives later, stays the canvas alone until the
+  // page is loaded again: the viewer layout is settled once, under the boot cover.
+  React.useEffect(() => {
+    if (!forkOffer) setViewerToolbars(false);
+  }, [forkOffer]);
+
+  // Fork on edit, the safety net: with KiCad's toolbars on screen, a local
+  // change of the design in this view-only session means a control got past
+  // the lock. The collab bindings report it (wasm/collab/local-change) and the
+  // offer logic opens the dialog; nothing is written anywhere.
+  React.useEffect(() => {
+    if (!ready || chromeLayout !== "viewer") return;
+    return setViewerLocalChangeListener((kind) => {
+      append(`[fork-offer] local change in a view-only session (${kind})`);
+      noteLocalChange();
+    });
+  }, [ready, chromeLayout, append]);
+
+  // With KiCad's toolbars on screen the floating viewer panels start inside
+  // the drawing area, not over the menu bar and the toolbars: how far the
+  // drawing area is from the window's edges (CSS variables the panels' default
+  // positions add; zero in every other session).
+  const [chromeInsets, setChromeInsets] = React.useState<{ top: number; left: number; right: number } | null>(null);
+  React.useEffect(() => {
+    if (!ready || chromeLayout !== "viewer") {
+      setChromeInsets(null);
+      return;
+    }
+    const measure = () => {
+      const r = glCanvasRect();
+      if (!r) return;
+      const next = {
+        top: Math.max(0, Math.round(r.y)),
+        left: Math.max(0, Math.round(r.x)),
+        right: Math.max(0, Math.round(window.innerWidth - (r.x + r.width))),
+      };
+      setChromeInsets((cur) =>
+        cur && cur.top === next.top && cur.left === next.left && cur.right === next.right ? cur : next,
+      );
+    };
+    measure();
+    // The toolbars are rebuilt now and then (theme, the Play button): measure
+    // again on a resize and at a slow beat, which costs one rectangle read.
+    window.addEventListener("resize", measure);
+    const tick = window.setInterval(measure, 1000);
+    return () => {
+      window.removeEventListener("resize", measure);
+      window.clearInterval(tick);
+    };
+  }, [ready, chromeLayout]);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#1a1a2e]" style={{
       // What covers the window's right edge: the plugin manager's sidebar, and the panels docked right.
       "--plugin-sidebar-offset": `calc(${ready && pluginPocEnabled && pluginView?.kind === 'manager' ? "min(360px, 90vw)" : "0px"} + ${docked.right}px)`,
-    } as React.CSSProperties}>
+      // Fork on edit: where the drawing area starts while KiCad's toolbars are shown to a viewer.
+      ...(chromeInsets
+        ? {
+            "--viewer-chrome-top": `${chromeInsets.top}px`,
+            "--viewer-chrome-left": `${chromeInsets.left}px`,
+            "--viewer-chrome-right": `${chromeInsets.right}px`,
+          }
+        : {}),
+    } as React.CSSProperties} data-chrome-layout={chromeLayout}>
       {/*
         wx.js addresses the DOM by id: #main-window is its top-level (id=0)
         window — it owns #canvas (created in boot's preRun) — and #window-container
@@ -2792,7 +2954,7 @@ export function WasmTool({
         <SimConsolePanel console={liveSession.console} onClose={() => setSimConsoleOpen(false)} />
       )}
       {ready && simPartsOpen && simPartsMod && simParts && (
-        <SimPartsPanel mod={simPartsMod} reader={simParts} doc={panelDoc} firmware={simPartsFirmware} thermal={simPartsThermal} report={liveReport} show={simPartsShow} onClose={() => setSimPartsOpen(false)} />
+        <SimPartsPanel mod={simPartsMod} reader={simParts} doc={panelDoc} firmware={simPartsFirmware} thermal={simPartsThermal} report={liveReport} show={simPartsShow} onFork={readOnly && forkOffer ? openForkOffer : undefined} onClose={() => setSimPartsOpen(false)} />
       )}
 
       {/* Team fonts (fonts 0002): the session menu's "Team fonts" row opens it. */}
