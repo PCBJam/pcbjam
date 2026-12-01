@@ -1,6 +1,6 @@
 import { execFile } from 'child_process';
 import * as fs from 'fs';
-import type { TestInfo } from '@playwright/test';
+import type { Page, TestInfo } from '@playwright/test';
 
 /**
  * Freeze diagnostics for a test that is about to time out.
@@ -216,4 +216,30 @@ export function armHangDiagnostics(testInfo: TestInfo): () => Promise<void> {
     fs.writeFileSync(file, await pending);
     await testInfo.attach('hang-diagnostics', { path: file, contentType: 'text/plain' });
   };
+}
+
+/**
+ * For a step that is known to leave a page dead: says which of the two it is, a page that crashed or one that stopped
+ * answering, with the process dump. Without it such a page only shows as an assertion that received nothing.
+ */
+export async function expectAnswers(page: Page, testInfo: TestInfo, what: string, timeoutMs = 10_000): Promise<void> {
+  let crashed = false;
+  const onCrash = () => (crashed = true);
+  page.on('crash', onCrash);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const silent = new Promise<'silent'>((resolve) => (timer = setTimeout(() => resolve('silent'), timeoutMs)));
+  const answer = page.evaluate(() => 1).then(
+    () => 'answers' as const,
+    (err: unknown) => `failed: ${String(err).split('\n')[0]}`,
+  );
+  const got = await Promise.race([answer, silent]);
+  clearTimeout(timer);
+  page.off('crash', onCrash);
+  if (got === 'answers') return;
+  const dump = process.platform === 'linux' ? await collect().catch((err: unknown) => `no dump: ${String(err)}`) : '(no dump: not Linux)';
+  const file = testInfo.outputPath('page-died.txt');
+  fs.writeFileSync(file, dump);
+  await testInfo.attach('page-died', { path: file, contentType: 'text/plain' });
+  console.log(`[page-died] ${what}: ${got}, crash event ${crashed}, page closed ${page.isClosed()}\n${dump.slice(0, 12_000)}`);
+  throw new Error(`${what}: the page ${crashed ? 'crashed' : got === 'silent' ? `did not answer for ${timeoutMs / 1000} s` : got}`);
 }

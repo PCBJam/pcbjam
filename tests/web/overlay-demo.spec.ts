@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { waitForRegistry, shotPath } from '../e2e/utils/element-tracker';
+import { expectAnswers } from '../e2e/utils/hang-diagnostics';
 
 /**
  * The internal "add a resistor" demo tour (docs/features/overlay-system 0002
@@ -155,7 +156,8 @@ test.describe('guide overlay demo tour', () => {
     expect(await tourStatus(page, 'add-resistor')).toBe('done');
   });
 
-  test('Back takes the placed resistor away and returns to the step before', async ({ page }) => {
+  test('Back takes the placed resistor away and returns to the step before', async ({ page }, testInfo) => {
+    page.on('crash', () => console.log('[overlay-demo] the page crashed'));
     // A file-backed page: Back restores the room's document, and a fileless tool has no room.
     await boot(page, '?overlayDemo=add-resistor', 'demo.kicad_sch');
     const resistors = () =>
@@ -170,6 +172,8 @@ test.describe('guide overlay demo tour', () => {
     expect(await resistors()).toBe(before + 1);
 
     await page.getByTestId('overlay-back').click();
+    // Chromium on CI left the page dead here (since 2026-11-26), seen only as a progress label that was not there.
+    await expectAnswers(page, testInfo, 'after Back');
     // "Find the resistor" only shows inside the chooser, so Back lands on "Place it" — with
     // the sheet as it was then: the resistor is gone again.
     await expect(progress(page)).toHaveText('3 / 4', { timeout: 30000 });
