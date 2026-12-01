@@ -243,6 +243,55 @@ describe("gateway facade — HTTP preload guard (selfhost 0004)", () => {
     expect(doc.getMap("m").toJSON()).toEqual({ k: "v", later: 2 });
   });
 
+  /** The room as it was before its last change: what a wake from hibernation may load. */
+  const trailing = (): Y.Doc => {
+    const d = new Y.Doc();
+    cleanups.push(() => d.destroy());
+    return d;
+  };
+
+  it("a room that trails after it covered the preload (a wake from hibernation) is answered, and the doc goes on syncing", async () => {
+    const { room, doc, facade, ws, ch } = preloaded();
+    const step1 = ws.frames().find((f) => f.type === 0)!;
+    ws.receiveText(JSON.stringify({ t: "hist", ch, id: "h1" }));
+    ws.receiveFrame(ch, step1Of(room));
+    ws.receiveFrame(ch, step2From(room, step1.frame));
+    await facade.whenSynced();
+    const resets: number[] = [];
+    facade.onReset(() => resets.push(1));
+    ws.sent = [];
+    const woken = trailing();
+    ws.receiveFrame(ch, step1Of(woken));
+    // Our Step2 brings the room what it lacks.
+    expect(ws.frames().filter((f) => f.type === 0)).toHaveLength(1);
+    expect(resets).toHaveLength(0);
+    ws.sent = [];
+    doc.getMap("m").set("mine", 1);
+    expect(ws.frames().filter((f) => f.type === 0)).toHaveLength(1);
+  });
+
+  it("a trailing room still stops the doc when the gateway names no history", async () => {
+    const { room, facade, ws, ch } = preloaded();
+    const step1 = ws.frames().find((f) => f.type === 0)!;
+    ws.receiveFrame(ch, step1Of(room));
+    ws.receiveFrame(ch, step2From(room, step1.frame));
+    await facade.whenSynced();
+    ws.sent = [];
+    ws.receiveFrame(ch, step1Of(trailing()));
+    expect(ws.frames().filter((f) => f.type === 0)).toHaveLength(0);
+  });
+
+  it("a preload no Step1 has covered yet is still checked after the sync", async () => {
+    const { room, facade, ws, ch } = preloaded();
+    const step1 = ws.frames().find((f) => f.type === 0)!;
+    ws.receiveText(JSON.stringify({ t: "hist", ch, id: "h1" }));
+    ws.receiveFrame(ch, step2From(room, step1.frame));
+    await facade.whenSynced();
+    ws.sent = [];
+    ws.receiveFrame(ch, step1Of(trailing()));
+    expect(ws.frames().filter((f) => f.type === 0)).toHaveLength(0);
+  });
+
   it("a room on a replaced history: never answered, the connect fails, nothing more is sent", async () => {
     const { doc, facade, ws, ch } = preloaded();
     const synced = facade.whenSynced();

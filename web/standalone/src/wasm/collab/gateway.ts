@@ -476,8 +476,9 @@ export interface GatewayFacadeOpts {
    */
   passiveSync?: boolean;
   /** selfhost 0004 part 1: the state vector of an HTTP preload already in
-   *  `doc`. Every server SyncStep1 must cover it, else the facade dies with
-   *  {@link CollabPreloadMismatchError} before answering. */
+   *  `doc`. The server's SyncStep1 must cover it, else the facade dies with
+   *  {@link CollabPreloadMismatchError} before answering. Once one did, and
+   *  the gateway names histories, later ones may trail. */
   preloadSv?: Uint8Array;
 }
 
@@ -500,7 +501,8 @@ export class GatewayDocFacade implements YjsProvider {
   private readonly passiveSync: boolean;
   private readonly gen: number | undefined;
   private dead: CollabSubRejectedError | CollabPreloadMismatchError | null = null;
-  private readonly preloadSv: Map<number, number> | null;
+  /** Until a server Step1 has covered it (see `preloadMismatch`). */
+  private preloadSv: Map<number, number> | null;
   private destroyed = false;
   /** A doc frame was past the worker's message limit: this doc's sync frames stop. */
   private tooLarge = false;
@@ -824,14 +826,26 @@ export class GatewayDocFacade implements YjsProvider {
 
   // --- internals ------------------------------------------------------------
 
-  /** A server SyncStep1 that does not cover the preload: die before
-   *  y-protocols answers it with our (foreign) history. */
+  /**
+   * A server SyncStep1 that does not cover the preload: die before
+   * y-protocols answers it with our (foreign) history.
+   *
+   * Only while the preload's history is unproven. A room woken from
+   * hibernation reloads what is at rest and sends Step1 to its connections
+   * BECAUSE it may trail them; refusing to answer that one stopped a live
+   * editor's sync for good. Once a Step1 covered the preload the doc is of
+   * the room's history, and a history replaced later is refused by its id
+   * (ysync 0015), when the gateway names one.
+   */
   private preloadMismatch(frame: Uint8Array): boolean {
     const d = decoding.createDecoder(frame.slice());
     decoding.readVarUint(d); // MESSAGE_SYNC
     if (decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1) return false;
     const server = Y.decodeStateVector(decoding.readVarUint8Array(d));
-    if (svCovers(server, this.preloadSv!)) return false;
+    if (svCovers(server, this.preloadSv!)) {
+      if (docHistories.has(this.doc)) this.preloadSv = null;
+      return false;
+    }
     this.dead = new CollabPreloadMismatchError(this.docPath);
     cwarn(`[gateway] ${this.dead.message}`);
     for (const w of this.syncWaiters.splice(0)) w.reject(this.dead);
