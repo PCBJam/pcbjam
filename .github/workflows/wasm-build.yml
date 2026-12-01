@@ -616,7 +616,13 @@ jobs:
         working-directory: tests
         env:
           PW_E2E_RETRIES: ${{ inputs.e2e_retries }}
-        run: xvfb-run -a npm run test:web:ci
+          # Temporary (2026-12-01): Chromium's own words on why its page dies in overlay-demo.spec.ts. It
+          # segfaults while it records a stack trace, i.e. while it already reports an earlier failure, and
+          # that one is printed on its stderr only. Console lines are dropped. To remove once it is known.
+          DEBUG: pw:browser
+        run: |
+          set -o pipefail
+          xvfb-run -a npm run test:web:ci 2>&1 | grep --line-buffered -vE 'pw:browser .*(INFO:CONSOLE|<launching>|dbus/)'
 
       # Runtime-perf E2E (eeschema + pcbnew): measures the current build's
       # load / open+render / FPS and writes tests/test-results/perf-*.json.
