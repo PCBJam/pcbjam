@@ -17,6 +17,7 @@ import {
 import { narrowBootForViewer } from "@/lib/boot-payload";
 import { API_BASE_URL, currentScope, docSourceConfig } from "@/lib/config";
 import { withCopyParam } from "@/lib/copy-context";
+import { forkOfferApplies, forkSessionKey, readForkOffer } from "@/lib/fork-offer";
 import {
   copyForcesReadOnly,
   copyNotReady,
@@ -34,6 +35,7 @@ import {
   resolveReadOnly,
 } from "@/lib/read-only-mode";
 import { MobileModeGate } from "@/components/MobileModeGate";
+import { ForkOfferHost } from "@/components/wasm-tool/ForkOffer";
 import { WasmTool } from "@/components/WasmTool";
 import { PreflightGate } from "@/preflight/PreflightGate";
 
@@ -181,6 +183,15 @@ export function ToolPage() {
       ? "comment"
       : resolvedComments;
   const badge = refBadgeText(data.copy);
+  // Fork on edit: the backend offers this visitor a copy of the project
+  // (signed in, not a member, public project). Pinned repository views and
+  // the phone layout stay plain viewers.
+  const sentOffer = readForkOffer(bootData?.boot?.forkOffer);
+  const forkOffer = forkOfferApplies({ offer: sentOffer, readOnly, pinnedView, mobile: isMobileMode(), tool })
+    ? sentOffer
+    : null;
+  // The person, the project and the working copy: the dialog lives as long as these stay the same.
+  const forkKey = forkSessionKey(bootData?.boot);
   // A read-only session boots with the VIEWER's catalog (3D-model origins
   // only). The server already does this for readers/commenters; a writer who
   // locked themselves (mobile 0002) got the full catalog in the payload, so
@@ -269,6 +280,17 @@ export function ToolPage() {
         onUseMobileLayout={onUseMobileLayout}
         boot={boot}
       />
+      {/* Fork on edit: the dialog behind the Session menu's "Fork to edit" row. */}
+      {forkOffer && forkKey && (
+        <ForkOfferHost
+          sessionKey={forkKey}
+          offer={forkOffer}
+          scope={currentScope()}
+          slug={slug}
+          path={targetPath}
+          tool={tool}
+        />
+      )}
       {badge && (
         <div
           className="pointer-events-none fixed left-1/2 top-1 z-50 -translate-x-1/2 rounded-full bg-sky-900/90 px-3 py-0.5 font-mono text-xs text-white"

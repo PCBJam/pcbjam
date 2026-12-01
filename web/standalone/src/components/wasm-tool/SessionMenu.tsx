@@ -7,6 +7,7 @@ import {
   Crosshair,
   EyeOff,
   FilePlus,
+  GitFork,
   Layers,
   LifeBuoy,
   ListTree,
@@ -27,6 +28,7 @@ import { PresenceRoster } from "@/components/PresenceRoster";
 import { SourceChip } from "@/components/SourceChip";
 import { OverlayMenu, OverlayMenuSection, OverlayMenuSub, overlayKbdClass, overlayPressedClass, overlayRowClass, useCloseOverlayMenu } from "@/components/OverlayMenu";
 import { openReportProblem } from "@/lib/diagnostics/report-problem-events";
+import { openForkOffer, useForkOffer } from "@/lib/fork-offer";
 import { CHROME_HOTKEY_LABEL } from "./ui-helpers";
 import { panelLayout, usePanelLayout } from "@/overlay/panel-layout";
 import type { StaleLibEntry } from "./useLibNotices";
@@ -289,6 +291,8 @@ export function SessionMenu({
   /** Something in the menu is new: the dot on the menu's button. */
   fresh?: boolean;
 }) {
+  // Fork on edit: set when the backend offers this visitor a fork (lib/fork-offer.ts).
+  const forkOffer = useForkOffer();
   // The child menus show only with something in them.
   const hasViewRows =
     !!onToggleReviewerSelections ||
@@ -337,7 +341,8 @@ export function SessionMenu({
               <SourceChip descriptor={sourceDescriptor} tone="muted" />
             </div>
           )}
-          {readOnly && (
+          {readOnly && forkOffer.session && <ForkToEditRow />}
+          {readOnly && !forkOffer.session && (
             <div
               data-testid="view-only-pill"
               className={`${overlayRowClass} cursor-default`}
@@ -651,6 +656,33 @@ export function SessionMenu({
         <ReportProblemRow />
       </OverlayMenuSection>
     </OverlayMenu>
+  );
+}
+
+/**
+ * Fork on edit: for a visitor the backend offers a fork to, the "View only"
+ * pill is a button. It opens the fork dialog.
+ */
+function ForkToEditRow() {
+  const closeMenu = useCloseOverlayMenu();
+  return (
+    <Tip content="This project is view only for you. Make your own copy to edit it.">
+      <Button
+        data-testid="view-only-pill"
+        data-fork-offer="1"
+        onClick={() => {
+          closeMenu();
+          openForkOffer();
+        }}
+        variant="plain"
+        size="row"
+        className={overlayRowClass}
+      >
+        <GitFork size={14} className="shrink-0 text-neutral-400 dark:text-white/50" />
+        <span>Fork to edit</span>
+        <span className="ml-auto text-[10px] text-neutral-400 dark:text-white/40">view only</span>
+      </Button>
+    </Tip>
   );
 }
 

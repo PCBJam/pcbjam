@@ -69,6 +69,10 @@ export interface BootPayload extends ProjectWithFiles {
    *  content, so the empty ones are answered locally. Absent for viewers,
    *  when boot's time cap fired, and on older backends. */
   mirrors?: import("@/wasm/libs/mirror-list-fetch").PreloadedMirrorList;
+  /** Fork on edit: this visitor may take a copy of the project from inside
+   *  the editor (lib/fork-offer.ts). Absent for everyone else and on backends
+   *  that do not know it. Read it with `readForkOffer`. */
+  forkOffer?: import("./fork-offer").ForkOfferPayload;
   projectSync: { manifest: SyncManifest; digest: string };
 }
 
