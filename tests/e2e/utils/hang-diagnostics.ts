@@ -218,6 +218,19 @@ export function armHangDiagnostics(testInfo: TestInfo): () => Promise<void> {
   };
 }
 
+/** The kernel's word on processes that died (a signal, or the OOM killer), and the machine's memory. */
+async function kernelSays(): Promise<string> {
+  const run = (cmd: string, args: string[]) =>
+    new Promise<string>((resolve) =>
+      execFile(cmd, args, { timeout: 5_000, maxBuffer: 8 << 20 }, (err, out) => resolve(err ? `(${cmd}: ${err.message.split('\n')[0]})` : out)),
+    );
+  const direct = await run('dmesg', []);
+  const log = direct.startsWith('(dmesg') ? await run('sudo', ['-n', 'dmesg']) : direct;
+  const lines = log.split('\n').filter((l) => /^\((dmesg|sudo)|chrom|headless|segfault|trap|oom|killed process/i.test(l));
+  const memory = await fs.promises.readFile('/proc/meminfo', 'utf8').catch(() => '');
+  return `kernel log:\n${lines.slice(-30).join('\n') || '(nothing about it)'}\nmemory:\n${memory.split('\n').slice(0, 5).join('\n')}\n`;
+}
+
 /**
  * For a step that is known to leave a page dead: says which of the two it is, a page that crashed or one that stopped
  * answering, with the process dump. Without it such a page only shows as an assertion that received nothing.
@@ -236,7 +249,10 @@ export async function expectAnswers(page: Page, testInfo: TestInfo, what: string
   clearTimeout(timer);
   page.off('crash', onCrash);
   if (got === 'answers') return;
-  const dump = process.platform === 'linux' ? await collect().catch((err: unknown) => `no dump: ${String(err)}`) : '(no dump: not Linux)';
+  const dump =
+    process.platform === 'linux'
+      ? `${await kernelSays()}\n${await collect().catch((err: unknown) => `no dump: ${String(err)}`)}`
+      : '(no dump: not Linux)';
   const file = testInfo.outputPath('page-died.txt');
   fs.writeFileSync(file, dump);
   await testInfo.attach('page-died', { path: file, contentType: 'text/plain' });
