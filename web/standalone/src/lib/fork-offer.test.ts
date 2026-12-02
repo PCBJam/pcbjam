@@ -9,6 +9,7 @@ import {
   forkLeaving,
   leaveForCopy,
   LEAVING_WAIT_MS,
+  noteEngineLocked,
   rememberForkedCopy,
   forkOfferApplies,
   forkOfferState,
@@ -394,26 +395,77 @@ describe("leaving for the copy", () => {
     expect(went).toEqual(["/copy"]);
   });
 
+  // What the wasm platform layer sets on every page with an open file.
+  const pageWithQuestion = (words: string) => ({ onbeforeunload: (() => words) as (() => string) | null });
+
   it("takes KiCad's unload question away before it leaves, so the browser does not ask 'Leave site?'", async () => {
-    // What the wasm platform layer sets on every page with an open file.
-    const page = { onbeforeunload: (() => "PCB file changes are unsaved") as (() => string) | null };
+    const page = pageWithQuestion("PCB file changes are unsaved");
     vi.stubGlobal("window", page);
+    noteEngineLocked(true);
     try {
       const atLeave: unknown[] = [];
       await leaveForCopy("/copy", () => atLeave.push(page.onbeforeunload));
       expect(atLeave).toEqual([null]);
     } finally {
+      noteEngineLocked(false);
       vi.unstubAllGlobals();
     }
   });
 
   it("the unload question goes on its own too (the reload after a local change, the dialog's links)", () => {
-    const page = { onbeforeunload: (() => "Schematic file changes are unsaved") as (() => string) | null };
+    const page = pageWithQuestion("Schematic file changes are unsaved");
     vi.stubGlobal("window", page);
+    noteEngineLocked(true);
     try {
       dropUnloadPrompt();
       expect(page.onbeforeunload).toBeNull();
     } finally {
+      noteEngineLocked(false);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // A member who lost their role while the editor was open gets the offer on an engine
+  // that was never locked: what they changed there is not saved, and the browser must ask.
+  it("keeps the unload question on a page whose engine is not locked", async () => {
+    const page = pageWithQuestion("PCB file changes are unsaved");
+    vi.stubGlobal("window", page);
+    try {
+      dropUnloadPrompt();
+      expect(page.onbeforeunload).not.toBeNull();
+      const went: string[] = [];
+      await leaveForCopy("/copy", (url) => went.push(url));
+      expect(went).toEqual(["/copy"]);
+      expect(page.onbeforeunload).not.toBeNull();
+      // A lock that went away with its engine counts as none.
+      noteEngineLocked(true);
+      noteEngineLocked(false);
+      dropUnloadPrompt();
+      expect(page.onbeforeunload).not.toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("loads nothing, and keeps the unload question, when the session ended during the wait", async () => {
+    const page = pageWithQuestion("PCB file changes are unsaved");
+    vi.stubGlobal("window", page);
+    noteEngineLocked(true);
+    let stopped!: () => void;
+    const off = onForkLeaving(() => new Promise<void>((resolve) => (stopped = resolve)));
+    const went: string[] = [];
+    let here = true;
+    try {
+      const leaving = leaveForCopy("/copy", (url) => went.push(url), () => here);
+      await Promise.resolve();
+      here = false;
+      stopped();
+      await leaving;
+      expect(went).toEqual([]);
+      expect(page.onbeforeunload).not.toBeNull();
+    } finally {
+      off();
+      noteEngineLocked(false);
       vi.unstubAllGlobals();
     }
   });

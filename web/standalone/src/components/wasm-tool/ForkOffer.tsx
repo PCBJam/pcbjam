@@ -156,9 +156,26 @@ const linkClass = "font-medium text-foreground underline underline-offset-4";
  * in this tab ends first, and then the copy is loaded ({@link leaveForCopy}).
  */
 const leaveForTheCopy = (e: React.MouseEvent<HTMLAnchorElement>): void => {
-  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  if (!loadsInThisTab(e)) return;
   e.preventDefault();
-  void leaveForCopy(e.currentTarget.href);
+  // The wait for what ends here can outlast the session the link belongs to.
+  const key = forkOfferState().session?.key;
+  void leaveForCopy(e.currentTarget.href, undefined, () => !!key && isForkOfferSession(key));
+};
+
+/** A plain click: the link replaces this page. Any other click opens a tab or a window. */
+function loadsInThisTab(e: React.MouseEvent<HTMLAnchorElement>): boolean {
+  return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+}
+
+/**
+ * A click on a link of the dialog to another page of the app (choose a
+ * username, sign in). When it replaces this page, KiCad's unload question
+ * goes first ({@link dropUnloadPrompt}); a click that opens a tab leaves this
+ * page as it is.
+ */
+const leaveByLink = (e: React.MouseEvent<HTMLAnchorElement>): void => {
+  if (loadsInThisTab(e)) dropUnloadPrompt();
 };
 
 /** After this long on the old page, a navigation to the copy is taken for one that did not happen. */
@@ -254,7 +271,7 @@ function ForkOfferDialog({
         // The copy exists whatever becomes of the navigation, so it is known
         // from here on.
         rememberForkedCopy(key, answer.copy);
-        await leaveForCopy(landing.editorUrl ?? landing.pageUrl);
+        await leaveForCopy(landing.editorUrl ?? landing.pageUrl, undefined, stillHere);
         // A navigation that does not happen (the browser asked "Leave site?" and
         // the visitor stayed, or the address did not load) must not leave a
         // loader that never ends and a dialog that cannot be closed.
@@ -420,7 +437,7 @@ function Notice({
     </a>
   );
   const username = (
-    <a className={linkClass} href={appPageUrl("/welcome", source)} data-testid="fork-offer-choose-username" onClick={() => dropUnloadPrompt()}>
+    <a className={linkClass} href={appPageUrl("/welcome", source)} data-testid="fork-offer-choose-username" onClick={leaveByLink}>
       Choose a username
     </a>
   );
@@ -430,7 +447,7 @@ function Notice({
       "signed-out",
       <>
         You are signed out.{" "}
-        <a className={linkClass} href={appPageUrl("/login", source)} onClick={() => dropUnloadPrompt()}>
+        <a className={linkClass} href={appPageUrl("/login", source)} onClick={leaveByLink}>
           Sign in
         </a>{" "}
         to fork this project.
