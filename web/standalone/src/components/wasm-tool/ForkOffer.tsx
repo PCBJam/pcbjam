@@ -16,6 +16,7 @@ import {
   bindForkOffer,
   closeForkOffer,
   dismissForkHint,
+  dropUnloadPrompt,
   endForkOffer,
   leaveForCopy,
   rememberForkedCopy,
@@ -124,7 +125,9 @@ function ForkHint() {
       size="text"
       data-testid="fork-offer-hint"
       onClick={() => openForkOffer()}
-      className="fixed bottom-12 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-full border border-border bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-md"
+      // Colors that the shared theme has (`card`). It has no `popover`: with that
+      // name the hint had no background and dark text, unreadable on the board.
+      className="fixed bottom-12 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-full border border-border bg-card px-3 py-1.5 text-xs text-card-foreground shadow-md"
     >
       View only. <span className="font-medium underline underline-offset-4">Fork to edit.</span>
     </Button>
@@ -208,6 +211,7 @@ function ForkOfferDialog({
     // only way back to it is a reload. Read from the store, not from the prop:
     // the change can arrive while the dialog is already open.
     if (forkOfferState().tainted) {
+      dropUnloadPrompt();
       window.location.reload();
       return;
     }
@@ -416,7 +420,7 @@ function Notice({
     </a>
   );
   const username = (
-    <a className={linkClass} href={appPageUrl("/welcome", source)} data-testid="fork-offer-choose-username">
+    <a className={linkClass} href={appPageUrl("/welcome", source)} data-testid="fork-offer-choose-username" onClick={() => dropUnloadPrompt()}>
       Choose a username
     </a>
   );
@@ -426,7 +430,7 @@ function Notice({
       "signed-out",
       <>
         You are signed out.{" "}
-        <a className={linkClass} href={appPageUrl("/login", source)}>
+        <a className={linkClass} href={appPageUrl("/login", source)} onClick={() => dropUnloadPrompt()}>
           Sign in
         </a>{" "}
         to fork this project.
