@@ -1,5 +1,6 @@
 import { mapLimit, type Tool } from "@pcbjam/shared";
 import {
+  ICONS_WAIT_MS,
   KICAD_CONFIG_DIR,
   MODELS_3D_ENV_VARS,
   MODELS_3D_ROOT,
@@ -10,6 +11,7 @@ import {
   TOOL_NEEDS_CONFIG_SEED,
   type Bundle,
 } from "./constants";
+import { iconArchiveGate } from "./icon-gate";
 import {
   installLibModelSource,
   installModel3dHandler,
@@ -638,19 +640,18 @@ async function doBoot(opts: BootOptions): Promise<void> {
 
   onStatus(fetchLabel);
 
-  // Prefetch images.tar.gz in parallel with the (much larger) wasm download —
-  // exactly as the harness does. writeResources (in preRun) writes it once ready.
-  let resourceData: Uint8Array | null = null;
-  void fetch(`${base}/images.tar.gz`)
-    .then((r) => {
+  // Prefetch images.tar.gz in parallel with the (much larger) wasm download -
+  // exactly as the harness does. writeResources (in preRun) writes it, and the
+  // start of a compiled engine waits for it (wasm/icon-gate says why): see
+  // instantiateWasm below.
+  const icons = iconArchiveGate(
+    fetch(`${base}/images.tar.gz`).then(async (r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.arrayBuffer();
-    })
-    .then((buf) => {
-      resourceData = new Uint8Array(buf);
-      log(`[boot] prefetched images.tar.gz (${resourceData.length} bytes)`);
-    })
-    .catch((err) => log(`[boot] images.tar.gz prefetch failed: ${String(err)}`));
+      return new Uint8Array(await r.arrayBuffer());
+    }),
+    ICONS_WAIT_MS,
+    log,
+  );
 
   // Use the GLOBAL `FS` (window.FS), exactly as the harness HTML does. This build
   // does NOT export `Module.FS` (touching it aborts: "'FS' was not exported"), but
@@ -697,11 +698,12 @@ async function doBoot(opts: BootOptions): Promise<void> {
   const writeResources = () => {
     const FS = moduleFS();
     FS.mkdirTree(RESOURCE_PATH);
-    if (resourceData) {
-      FS.writeFile(`${RESOURCE_PATH}/images.tar.gz`, resourceData);
+    const archive = icons.bytes();
+    if (archive) {
+      FS.writeFile(`${RESOURCE_PATH}/images.tar.gz`, archive);
       log(`[boot] wrote images.tar.gz to ${RESOURCE_PATH}`);
     } else {
-      log("[boot] images.tar.gz not ready at preRun (wasm beat the fetch)");
+      log("[boot] no images.tar.gz at preRun: the editor starts without its icons");
     }
   };
 
@@ -880,23 +882,24 @@ async function doBoot(opts: BootOptions): Promise<void> {
             (line) => log(line),
           );
           const ct = resp.headers.get("content-type") ?? "";
+          let made: WebAssembly.WebAssemblyInstantiatedSource;
           if (ct.includes("application/wasm") && WebAssembly.instantiateStreaming) {
-            const { instance, module } = await WebAssembly.instantiateStreaming(
-              resp,
-              imports,
-            );
-            success(instance, module);
+            made = await WebAssembly.instantiateStreaming(resp, imports);
           } else {
             // Fallback (no streaming, or a server that mislabels the MIME type):
             // buffer then compile. Costs peak memory but always works.
             const bytes = await resp.arrayBuffer();
             onStatus("Compiling…");
-            const { instance, module } = await WebAssembly.instantiate(bytes, imports);
-            success(instance, module);
+            made = await WebAssembly.instantiate(bytes, imports);
           }
-          // Download + compile both succeeded — safe to record "downloaded"
-          // (a truncated stream would have thrown above).
+          // Download + compile both succeeded - safe to record "downloaded"
+          // (a truncated stream would have thrown above). Before the wait below:
+          // a reload during it must not ask for the download again.
           onWasmInstantiated?.();
+          // `success` runs preRun, which writes the icon archive: not before its
+          // download has ended (wasm/icon-gate).
+          await icons.beforeStart(() => onStatus("Loading toolbar icons…"));
+          success(made.instance, made.module);
           onStatus("Starting KiCad…");
         } catch (e) {
           log(`[boot] wasm instantiate failed: ${String(e)}`);

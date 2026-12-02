@@ -12,6 +12,7 @@
  *      in-browser validation.
  */
 
+import { ICONS_WAIT_MS } from "./constants";
 import { documentTexts } from "./local-fonts";
 
 export interface OpenFlowOptions {
@@ -237,14 +238,19 @@ async function waitForOpenSettled(
   return true;
 }
 
-/** The editor's frame is up: the runtime initialized and its embind exports are registered. */
+/**
+ * The editor's frame is up: the runtime initialized and its embind exports are registered.
+ * This clock can start while the engine is still being compiled, and a compiled engine's
+ * start can be held for the icon archive (wasm/icon-gate): the wait is longer by that
+ * limit, so the hold takes nothing from `timeoutMs`.
+ */
 export function waitForEditorFrame(win: ToolWindow, timeoutMs: number) {
   return waitFor(
     () =>
       visible(win, {}).some(
         (e) => /Frame$/.test(e.typeName) || e.name.endsWith("Frame"),
       ),
-    timeoutMs,
+    timeoutMs + ICONS_WAIT_MS,
   );
 }
 

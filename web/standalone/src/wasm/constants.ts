@@ -20,6 +20,13 @@ export const RESOURCE_PATH =
   "/workspace/build-wasm/sysroot/share/kicad/resources";
 
 /**
+ * How long a compiled engine waits for the icon archive before it starts
+ * without it (wasm/icon-gate). The wait for the editor's frame is longer by
+ * the same amount (open-flow), so this never takes from that deadline.
+ */
+export const ICONS_WAIT_MS = 15_000;
+
+/**
  * argv[0] each tool's DEBUG check expects. These MUST match the values the
  * proven harness HTMLs set as `Module.thisProgram` (tests/apps/kicad/<tool>.html)
  * — notably the calculator binary is `pcb_calculator`, not `calculator`.
