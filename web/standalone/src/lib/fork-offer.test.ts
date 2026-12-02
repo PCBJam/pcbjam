@@ -4,6 +4,7 @@ import {
   blockedMeans,
   closeForkOffer,
   dismissForkHint,
+  dropUnloadPrompt,
   endForkOffer,
   forkLeaving,
   leaveForCopy,
@@ -391,6 +392,30 @@ describe("leaving for the copy", () => {
     const went: string[] = [];
     await leaveForCopy("/copy", (url) => went.push(url));
     expect(went).toEqual(["/copy"]);
+  });
+
+  it("takes KiCad's unload question away before it leaves, so the browser does not ask 'Leave site?'", async () => {
+    // What the wasm platform layer sets on every page with an open file.
+    const page = { onbeforeunload: (() => "PCB file changes are unsaved") as (() => string) | null };
+    vi.stubGlobal("window", page);
+    try {
+      const atLeave: unknown[] = [];
+      await leaveForCopy("/copy", () => atLeave.push(page.onbeforeunload));
+      expect(atLeave).toEqual([null]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("the unload question goes on its own too (the reload after a local change, the dialog's links)", () => {
+    const page = { onbeforeunload: (() => "Schematic file changes are unsaved") as (() => string) | null };
+    vi.stubGlobal("window", page);
+    try {
+      dropUnloadPrompt();
+      expect(page.onbeforeunload).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("knows the copy before the page leaves for it, and leaves the dialog as it is", () => {

@@ -351,6 +351,21 @@ export function forkLeaving(waitMs: number = LEAVING_WAIT_MS): Promise<void> {
 }
 
 /**
+ * KiCad keeps a question for the browser on every page that has a file open
+ * ("PCB file changes are unsaved": the wasm platform layer sets
+ * `window.onbeforeunload` for it, in every session). Once the visitor has
+ * clicked anything, the browser then asks "Leave site? Changes you made may
+ * not be saved." before every navigation. A session with the fork offer is
+ * view-only and has nothing to save, so on a way out that the dialog itself
+ * offers (the copy, the reload after a local change, the username and sign-in
+ * pages) the question only stands in the way. Found by hand in Chrome on
+ * 2026-12-02: a browser driven by a test never shows the question.
+ */
+export function dropUnloadPrompt(): void {
+  if (typeof window !== "undefined") window.onbeforeunload = null;
+}
+
+/**
  * Load the copy at `url` in this tab, once what runs only here has ended
  * ({@link forkLeaving}). `go` is the navigation (a test passes its own).
  */
@@ -359,6 +374,7 @@ export async function leaveForCopy(
   go: (url: string) => void = (u) => window.location.assign(u),
 ): Promise<void> {
   await forkLeaving();
+  dropUnloadPrompt();
   go(url);
 }
 
