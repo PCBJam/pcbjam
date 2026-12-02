@@ -355,25 +355,44 @@ export function forkLeaving(waitMs: number = LEAVING_WAIT_MS): Promise<void> {
  * ("PCB file changes are unsaved": the wasm platform layer sets
  * `window.onbeforeunload` for it, in every session). Once the visitor has
  * clicked anything, the browser then asks "Leave site? Changes you made may
- * not be saved." before every navigation. A session with the fork offer is
- * view-only and has nothing to save, so on a way out that the dialog itself
- * offers (the copy, the reload after a local change, the username and sign-in
- * pages) the question only stands in the way. Found by hand in Chrome on
- * 2026-12-02: a browser driven by a test never shows the question.
+ * not be saved." before every navigation. A locked engine has nothing to save,
+ * so on a way out that the dialog itself offers (the copy, the reload after a
+ * local change, the username and sign-in pages) the question only stands in
+ * the way. Found by hand in Chrome on 2026-12-02: a browser driven by a test
+ * answers the question itself, so no test had seen it.
+ *
+ * The question goes only when THIS page's engine was locked at its boot
+ * ({@link noteEngineLocked}). The offer follows the newest boot payload, and
+ * the lock is set once, at boot: a member who lost their role while the editor
+ * was open can get the offer on an engine that still takes edits. Their page
+ * keeps the question.
  */
 export function dropUnloadPrompt(): void {
-  if (typeof window !== "undefined") window.onbeforeunload = null;
+  if (engineLocked && typeof window !== "undefined") window.onbeforeunload = null;
+}
+
+let engineLocked = false;
+
+/** The editor component says whether the engine on this page is locked: true
+ *  once the lock was applied at boot, false when that engine goes away. */
+export function noteEngineLocked(locked: boolean): void {
+  engineLocked = locked;
 }
 
 /**
  * Load the copy at `url` in this tab, once what runs only here has ended
  * ({@link forkLeaving}). `go` is the navigation (a test passes its own).
+ * `wanted` is asked after that wait, which can take two seconds: a session
+ * that ended meanwhile (the offer was taken back, another person signed in)
+ * loads nothing.
  */
 export async function leaveForCopy(
   url: string,
   go: (url: string) => void = (u) => window.location.assign(u),
+  wanted: () => boolean = () => true,
 ): Promise<void> {
   await forkLeaving();
+  if (!wanted()) return;
   dropUnloadPrompt();
   go(url);
 }

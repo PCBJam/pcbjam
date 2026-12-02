@@ -150,7 +150,7 @@ import {
   toggleChromeHidden,
   useChromeHidden,
 } from "@/lib/chrome-visibility";
-import { noteLocalChange, onForkLeaving, openForkOffer } from "@/lib/fork-offer";
+import { noteEngineLocked, noteLocalChange, onForkLeaving, openForkOffer } from "@/lib/fork-offer";
 import { setViewerLocalChangeListener } from "@/wasm/collab/local-change";
 import { glCanvasRect } from "@/wasm/canvas-coords";
 import { settleViewerChrome, type ViewerChromeModule } from "@/components/wasm-tool/viewer-chrome";
@@ -1896,6 +1896,8 @@ export function WasmTool({
               throw new Error("read-only lock did not apply");
             }
             append("[readonly] wasm frame locked (kicadSetReadOnly)");
+            // The fork dialog drops KiCad's unload question only on a locked engine.
+            if (!disposedRef.current) noteEngineLocked(true);
           } else if (tool !== "gerbview" && tool !== "calculator") {
             throw new Error(
               "read-only mode is not supported by this build (kicadSetReadOnly missing)",
@@ -2350,6 +2352,7 @@ export function WasmTool({
       removePartCopyBridge?.();
       removePartCopyBridge = null;
       setActiveEditor(null);
+      noteEngineLocked(false);
       oom.stop();
     };
     // Boot is one-shot per mount; deps intentionally exclude files/targetPath so
