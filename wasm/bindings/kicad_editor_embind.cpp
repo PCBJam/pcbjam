@@ -407,7 +407,16 @@ static bool chromeIsHidden( wxFrame* aFrame )
         if( chromeSkipsPane( pane ) )
             continue;
 
-        if( pane.IsShown() || ( pane.window && pane.window->IsShown() ) )
+        if( pane.IsShown() )
+            return false;
+
+        // What a pane has on screen: its own window when it is docked, the small frame
+        // around it when it floats. The pane manager hides a floating pane by hiding that
+        // frame, and the window inside keeps saying "shown".
+        const wxWindow* onScreen = pane.IsFloating() ? static_cast<const wxWindow*>( pane.frame )
+                                                     : pane.window;
+
+        if( onScreen && onScreen->IsShown() )
             return false;
     }
 
@@ -430,6 +439,7 @@ static struct
 {
     wxFrame*         boundTo = nullptr;
     int              stripsClosed = 0;    ///< strips the idle check closed
+    int              menuBarsHidden = 0;  ///< menu bars hidden again on a canvas-only frame
     bool             testHold = false;    ///< test only: a strip stays up (kicadViewerLayoutTest)
     int              testLinkClicks = 0;  ///< test only: clicks that reached the test strip's link
     wxHyperlinkCtrl* testLink = nullptr;  ///< test only: that link, while its strip has it
@@ -456,6 +466,26 @@ static void lockedSessionStrips( wxFrame* aFrame, bool aLocked, bool aClose )
     }
 }
 
+/// A locked frame that shows the canvas alone keeps its menu bar hidden (s_chromeSnap is
+/// valid for such a frame; the viewer layout clears that). KiCad builds a new menu bar in
+/// a deferred call (a language change, the file history), and a new bar comes shown. For
+/// the fallback of the viewer layout that call can be queued already when the old bar is
+/// hidden. Answers whether a bar was hidden.
+static bool lockedSessionHidesMenuBar( wxFrame* aFrame )
+{
+    if( !PCBJAM_READ_ONLY::IsReadOnly() || !s_chromeSnap.valid || s_chromeSnap.frame != aFrame )
+        return false;
+
+    wxMenuBar* menuBar = aFrame->GetMenuBar();
+
+    if( !menuBar || !menuBar->IsShown() )
+        return false;
+
+    menuBar->Show( false );
+    ++s_lockedSession.menuBarsHidden;
+    return true;
+}
+
 static void lockedSessionOnIdle( wxIdleEvent& aEvent )
 {
     aEvent.Skip();
@@ -467,6 +497,45 @@ static void lockedSessionOnIdle( wxIdleEvent& aEvent )
     }
 
     lockedSessionStrips( s_lockedSession.boundTo, true, true );
+
+    // The size handler below takes a new menu bar in the call that attaches it. This is for
+    // a bar that got shown any other way.
+    if( lockedSessionHidesMenuBar( s_lockedSession.boundTo ) )
+        s_lockedSession.boundTo->SendSizeEvent();
+}
+
+/// The port sends the frame a size event in the very call that attaches a new menu bar
+/// (wxFrame::AttachMenuBar), before anything else can run. The bar is hidden right there,
+/// and the frame lays itself out without it: it is never on screen.
+static void lockedSessionOnSize( wxSizeEvent& aEvent )
+{
+    aEvent.Skip();
+
+    if( s_lockedSession.boundTo )
+        lockedSessionHidesMenuBar( s_lockedSession.boundTo );
+}
+
+/// File > Open Recent. Its rows are plain menu ids, not actions: KiCad's frame
+/// loads the named file directly, and the lock never hears of it. In a locked
+/// session that would replace the board or sheet on screen with a file of the
+/// editor's own file system, under the collab binding. A handler bound on the
+/// frame runs before the frame's own event table, so the event is taken here
+/// and reported like a blocked menu action (the page then offers the fork).
+/// Emptying the list instead does not hold: KiCad adds the open file again at
+/// every save into its own file system, and the menu bar keeps a copy of the rows.
+/// Bound with the lock, not with the viewer layout: a session that shows the canvas
+/// alone has no menu on screen, but KiCad can build a new menu bar there as well.
+static void lockedSessionOnRecentFile( wxCommandEvent& aEvent )
+{
+    if( !PCBJAM_READ_ONLY::IsReadOnly() )
+    {
+        aEvent.Skip();
+        return;
+    }
+
+    PCBJAM_EDITOR_EVENTS::ActionBlocked( aEvent.GetId() == ID_FILE_LIST_CLEAR ? "pcbjam.recentFiles.clear"
+                                                                              : "pcbjam.recentFiles.open",
+                                         "menu", false );
 }
 
 
@@ -491,9 +560,13 @@ static bool kicadSetReadOnly( bool aReadOnly )
     // The message strips: inert and closed while locked (lockedSessionStrips).
     lockedSessionStrips( frame, aReadOnly, true );
 
+    // Bound once per frame; the handlers do nothing while the session is not locked.
     if( aReadOnly && s_lockedSession.boundTo != frame )
     {
         frame->Bind( wxEVT_IDLE, &lockedSessionOnIdle );
+        frame->Bind( wxEVT_SIZE, &lockedSessionOnSize );
+        frame->Bind( wxEVT_MENU, &lockedSessionOnRecentFile, ID_FILE1, ID_FILEMAX );
+        frame->Bind( wxEVT_MENU, &lockedSessionOnRecentFile, ID_FILE_LIST_CLEAR );
         s_lockedSession.boundTo = frame;
     }
 
@@ -534,7 +607,8 @@ static struct
     int      themeUndone = 0;  ///< of those, the ones that found a part of it undone
     int      idleRepairs = 0;  ///< times the idle check had to put the layout back
     bool     repairFailed = false; ///< a repair did not hold: the layout ended
-    bool     testFailRepair = false; ///< test only: the next repair does not hold
+    bool     testFailRepair = false; ///< test only: the next repair's own check says it did not hold
+    bool     testFailRebuild = false; ///< test only: the same, for the repair of the next toolbar rebuild
     std::string lastIdleFaults;    ///< what the last idle repair found, in words
     wxFrame* idleBoundTo = nullptr;
 } s_viewerLayout;
@@ -543,27 +617,10 @@ static void viewerLayoutEnds()
 {
     s_viewerLayout.active = false;
     s_viewerLayout.frame = nullptr;
-}
 
-/// File > Open Recent. Its rows are plain menu ids, not actions: KiCad's frame
-/// loads the named file directly, and the lock never hears of it. In a locked
-/// session that would replace the board or sheet on screen with a file of the
-/// editor's own file system, under the collab binding. A handler bound on the
-/// frame runs before the frame's own event table, so the event is taken here
-/// and reported like a blocked menu action (the page then offers the fork).
-/// Emptying the list instead does not hold: KiCad adds the open file again at
-/// every save into its own file system, and the menu bar keeps a copy of the rows.
-static void viewerLayoutOnRecentFile( wxCommandEvent& aEvent )
-{
-    if( !PCBJAM_READ_ONLY::IsReadOnly() )
-    {
-        aEvent.Skip();
-        return;
-    }
-
-    PCBJAM_EDITOR_EVENTS::ActionBlocked( aEvent.GetId() == ID_FILE_LIST_CLEAR ? "pcbjam.recentFiles.clear"
-                                                                              : "pcbjam.recentFiles.open",
-                                         "menu", false );
+    // test only: a failure that was armed for this layout does not wait for the next one
+    s_viewerLayout.testFailRepair = false;
+    s_viewerLayout.testFailRebuild = false;
 }
 
 /// The frame the viewer layout exists for: the PCB or the schematic editor.
@@ -751,6 +808,11 @@ static bool viewerLayoutApply( wxFrame* aFrame )
     mgr->Update();
     aFrame->SendSizeEvent();
 
+    // Test only: the repair ran, and its check says that it did not hold. Injected here, so
+    // that the callers meet it where a real failure shows: in this answer.
+    if( s_viewerLayout.testFailRepair )
+        return false;
+
     return viewerLayoutFaults( aFrame ).empty();
 }
 
@@ -774,7 +836,7 @@ static void viewerLayoutRepair( const std::string& aFound )
 {
     wxFrame* frame = s_viewerLayout.frame;
 
-    if( !s_viewerLayout.testFailRepair && viewerLayoutApply( frame ) )
+    if( viewerLayoutApply( frame ) )
         return;
 
     // What is still wrong says more than what was found before the repair.
@@ -848,13 +910,11 @@ static bool kicadSetViewerLayout()
         return false;
     }
 
-    // Bound once per frame; the handlers do nothing while the layout is off
-    // (the idle check) or the session is not locked (the recent files).
+    // Bound once per frame; the handler does nothing while the layout is off. (The guard on
+    // File > Open Recent is bound with the lock: kicadSetReadOnly.)
     if( s_viewerLayout.idleBoundTo != frame )
     {
         frame->Bind( wxEVT_IDLE, &viewerLayoutOnIdle );
-        frame->Bind( wxEVT_MENU, &viewerLayoutOnRecentFile, ID_FILE1, ID_FILEMAX );
-        frame->Bind( wxEVT_MENU, &viewerLayoutOnRecentFile, ID_FILE_LIST_CLEAR );
         s_viewerLayout.idleBoundTo = frame;
     }
 
@@ -874,6 +934,12 @@ extern "C" void pcbjam_toolbars_recreated( wxWindow* aFrame )
 
     if( !undone.empty() )
         ++s_viewerLayout.undone;
+
+    if( s_viewerLayout.testFailRebuild )
+    {
+        s_viewerLayout.testFailRebuild = false;
+        s_viewerLayout.testFailRepair = true;
+    }
 
     // KiCad is still inside its rebuild here: when this returns, the layout is
     // back or the frame shows the canvas alone. Not left to the next idle pass.
@@ -925,12 +991,21 @@ static int kicadViewerLayoutVersion()
 ///  "rebuild": KiCad rebuilds its toolbars right here, and a viewer layout that
 ///             is on cannot be put back after it. The answer is taken in the
 ///             same call: before any idle pass, before the browser has control.
+///  "next-rebuild": the same failure, for the next rebuild KiCad makes by itself
+///             (a language change).
+///  "float":   one side panel floats and is hidden, the way KiCad restores a
+///             floating panel from its settings (the schematic's hierarchy).
+///  "menubar": KiCad builds a new menu bar in a deferred call, as it does for a
+///             language change and for the file history.
+///  "recent":  the first row of File > Open Recent is chosen, as the menu sends
+///             it. In a locked session only: anywhere else KiCad loads the file.
 static std::string kicadViewerLayoutTest( const std::string& aWhat )
 {
     EDA_BASE_FRAME* frame =
             wxTheApp ? dynamic_cast<EDA_BASE_FRAME*>( wxTheApp->GetTopWindow() ) : nullptr;
     WX_INFOBAR*     strip = frame ? frame->GetInfoBar() : nullptr;
     nlohmann::json  out = { { "ok", false } };
+    nlohmann::json  floating;
 
     if( !frame || !strip )
         return out.dump();
@@ -970,9 +1045,69 @@ static std::string kicadViewerLayoutTest( const std::string& aWhat )
         if( s_viewerLayout.active && s_viewerLayout.frame != frame )
             return out.dump();
 
-        s_viewerLayout.testFailRepair = s_viewerLayout.active;
+        // Armed for this rebuild only, whatever way the call is left.
+        struct ARMED
+        {
+            ARMED() { s_viewerLayout.testFailRebuild = s_viewerLayout.active; }
+            ~ARMED() { s_viewerLayout.testFailRebuild = s_viewerLayout.testFailRepair = false; }
+        } armed;
+
         frame->RecreateToolbars();
-        s_viewerLayout.testFailRepair = false;
+    }
+    else if( aWhat == "next-rebuild" )
+    {
+        if( !s_viewerLayout.active || s_viewerLayout.frame != frame )
+            return out.dump();
+
+        s_viewerLayout.testFailRebuild = true;
+    }
+    else if( aWhat == "menubar" )
+    {
+        frame->ReCreateMenuBar();
+    }
+    else if( aWhat == "recent" )
+    {
+        if( !PCBJAM_READ_ONLY::IsReadOnly() )
+            return out.dump();
+
+        wxCommandEvent choice( wxEVT_MENU, ID_FILE1 );
+
+        choice.SetEventObject( frame );
+        frame->ProcessWindowEvent( choice );
+    }
+    else if( aWhat == "float" )
+    {
+        wxAuiManager*  mgr = wxAuiManager::GetManager( frame );
+        wxAuiPaneInfo* panel = nullptr;
+
+        for( size_t i = 0; mgr && !panel && i < mgr->GetAllPanes().GetCount(); ++i )
+        {
+            wxAuiPaneInfo& pane = mgr->GetAllPanes().Item( i );
+
+            if( !chromeSkipsPane( pane ) && pane.window && !pane.IsFloating()
+                && !dynamic_cast<ACTION_TOOLBAR*>( pane.window )
+                && !dynamic_cast<WX_INFOBAR*>( pane.window ) )
+            {
+                panel = &pane;
+            }
+        }
+
+        if( !panel )
+            return out.dump();
+
+        const wxString name = panel->name;
+
+        panel->Float().Hide();
+        mgr->Update();
+
+        // by name again: the update may have moved the pane records
+        const wxAuiPaneInfo& floated = mgr->GetPane( name );
+
+        floating = { { "name", name.ToStdString() },
+                     { "paneShown", floated.IsShown() },
+                     { "windowShown", floated.window && floated.window->IsShown() },
+                     { "frameShown", floated.frame && floated.frame->IsShown() },
+                     { "hasFrame", floated.frame != nullptr } };
     }
     else if( aWhat != "probe" )
     {
@@ -987,7 +1122,11 @@ static std::string kicadViewerLayoutTest( const std::string& aWhat )
             { "stripsClosed", s_lockedSession.stripsClosed },
             { "layoutActive", s_viewerLayout.active },
             { "canvasOnly", chromeIsHidden( frame ) },
-            { "idleRepairs", s_viewerLayout.idleRepairs } };
+            { "idleRepairs", s_viewerLayout.idleRepairs },
+            { "menuBarsHidden", s_lockedSession.menuBarsHidden } };
+
+    if( !floating.is_null() )
+        out["floating"] = floating;
 
     wxHyperlinkCtrl* link = s_lockedSession.testLink;
 
