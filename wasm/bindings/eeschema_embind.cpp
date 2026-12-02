@@ -657,6 +657,24 @@ void rebaseline()
     }
 }
 
+// A field, a symbol's pin or a sheet's pin belongs to its parent: the parent frees it, so a
+// removal must never free it on its own. A remote removal lists a symbol's pins next to the
+// symbol (the room keeps their uuids), and freeing them here freed them a second time with the
+// symbol. Nothing noticed at once: the allocator's free list was broken, and a later free
+// (often while the canvas redrew) wrote through it, out of the wasm memory.
+static bool ownedByParent( const SCH_ITEM* aItem )
+{
+    switch( aItem->Type() )
+    {
+    case SCH_FIELD_T:
+    case SCH_PIN_T:
+    case SCH_SHEET_PIN_T:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // The live item a room payload's uuid refers to: one on the SHOWN screen (a room is
 // one sheet). SCHEMATIC::ResolveItem alone is hierarchy-wide — with a copied sheet file
 // (repeated uuids), or a doc that already holds another sheet's root (the pre-fix
@@ -1752,7 +1770,7 @@ void doApply( SCH_EDIT_FRAME* aFrame, const json& aDelta )
         {
             commit.Remove( item, path.LastScreen() );
 
-            if( item->Type() != SCH_FIELD_T )
+            if( !ownedByParent( item ) )
                 removedItems.push_back( item );
 
             staged = true;
@@ -2024,7 +2042,7 @@ void doApplyItems( SCH_EDIT_FRAME* aFrame, const json& aPayload )
         {
             commit.Remove( item, currentScreen( aFrame ) );
 
-            if( item->Type() != SCH_FIELD_T )
+            if( !ownedByParent( item ) )
                 removedItems.push_back( item );
 
             staged = true;
@@ -2150,7 +2168,7 @@ void doApplyItems( SCH_EDIT_FRAME* aFrame, const json& aPayload )
 
                 commit.Remove( existing, currentScreen( aFrame ) );
 
-                if( existing->Type() != SCH_FIELD_T )
+                if( !ownedByParent( existing ) )
                     removedItems.push_back( existing );
             }
 
