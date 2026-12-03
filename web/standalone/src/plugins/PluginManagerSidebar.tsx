@@ -14,7 +14,7 @@ import { selectModule, selectItems } from './selection';
 import { geometryModule, openGeometry } from './board-geometry';
 import { browserExportsAvailable, runBrowserExports } from './browser-exports';
 import { createDocumentAPI } from './document-api';
-import { sessionFeature, sessionIdentity } from '@/lib/session-identity';
+import { sessionIdentity } from '@/lib/session-identity';
 import { API_BASE_URL, PLUGIN_DOCS_URL } from '@/lib/config';
 import { downloadBytes } from '@/lib/download';
 import { verifyPluginAccount } from './verify-account';
@@ -207,14 +207,14 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
           selection:()=>getLocalSelection().uuids,subscribeSelection:subscribeLocalSelection,geometry:openGeometry}) : undefined;
         instance = await host.mountPackagePlugin(target, {
           plugin: active, signal: abort.signal, documents, authorize,
-          localChecks: hostedPlugins && sessionFeature('pluginLocalChecks'),
+          localChecks: hostedPlugins,
           // Sites the plugin declared and the user granted, reachable from its Worker (plugins 0022 M3).
-          network: hostedPlugins && sessionFeature('pluginNetwork'),
-          // Exports run in this editor on the open board (plugins 0029); without the toggle, or on an
-          // engine without the binding, on the server.
-          ...(hostedPlugins && tool === 'pcbnew' && sessionFeature('pluginBrowserExports') && browserExportsAvailable() ? { browserExports: runBrowserExports } : {}),
+          network: hostedPlugins,
+          // Exports run in this editor on the open board (plugins 0029); on an engine without the
+          // binding, on the server.
+          ...(hostedPlugins && tool === 'pcbnew' && browserExportsAvailable() ? { browserExports: runBrowserExports } : {}),
           // Published releases from content-hash URLs, no activation (plugins 0022 M2).
-          hashServing: hostedPlugins && sessionFeature('pluginHashServing') && active.published ? catalog.hashAccount() ?? undefined : undefined,
+          hashServing: hostedPlugins && active.published ? catalog.hashAccount() ?? undefined : undefined,
           // Dev only: the local plugin lab's UI origin when it is not on the default :4318.
           ...(import.meta.env.DEV && import.meta.env.VITE_PLUGIN_UI_ORIGIN ? { uiOrigin: import.meta.env.VITE_PLUGIN_UI_ORIGIN as string } : {}),
           onAuthorizationReady:check=>{authorizeOperation=check;},

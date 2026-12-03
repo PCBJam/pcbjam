@@ -1,5 +1,5 @@
 /**
- * Plugin exports in the browser (plugins 0029, the `pluginBrowserExports` toggle).
+ * Plugin exports in the browser (plugins 0029).
  *
  * `exports.run` / `exports.runMany` otherwise run kicad_tools on the server: a
  * container that may be asleep, the board copied over and loaded again, the

@@ -122,8 +122,8 @@ async function main() {
     // Remote mode: projects, files and auth all come from the closed API.
     // (No VITE_PROJECT_SOURCE ⇒ "remote"; no VITE_LOCAL_PROJECTS.)
     VITE_API_BASE_URL: a.apiBase,
-    // Hosted plugins and tutorials follow the API's per-session `plugins` /
-    // `tutorials` toggles at runtime; only the dev-only local lab stays off.
+    // Hosted plugins and tutorials follow the API's per-session `plugins`
+    // toggle at runtime; only the dev-only local lab stays off.
     VITE_PLUGIN_POC: "0",
     // Live collab: Y.Doc rooms on the sync worker, reached through the API
     // host's path route; documents load from their ydoc.

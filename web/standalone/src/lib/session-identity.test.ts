@@ -89,18 +89,29 @@ describe("loadSessionIdentity", () => {
 
 describe("sessionFeature", () => {
   it("reads the backend's per-session toggles; anything else is off", async () => {
-    mockMe({ user: null, features: { plugins: true, tutorials: false, mcp: "yes" } });
+    mockMe({ user: null, features: { plugins: true, heldSheets: false, mcp: "yes" } });
     expect(sessionFeature("plugins")).toBe(false);
     await loadSessionIdentity("http://api");
     expect(sessionFeature("plugins")).toBe(true);
-    expect(sessionFeature("tutorials")).toBe(false);
+    expect(sessionFeature("heldSheets")).toBe(false);
     expect(sessionFeature("mcp")).toBe(false);
     expect(sessionFeature("unknown")).toBe(false);
   });
 
-  it("is seeded from the boot payload; backends without /api/me leave it off", async () => {
-    seedSessionIdentity({ user: { slug: "carol" }, features: { tutorials: true } });
+  it("reads `tutorials` beside the map as a feature: the deployment runs them (no toggle since 2026-12-03)", async () => {
+    mockMe({ user: null, features: { plugins: false }, tutorials: true });
+    await loadSessionIdentity("http://api");
     expect(sessionFeature("tutorials")).toBe(true);
+    expect(sessionFeature("plugins")).toBe(false);
+    resetSessionIdentityForTest();
+    mockMe({ user: null, features: { plugins: true }, tutorials: false });
+    await loadSessionIdentity("http://api");
+    expect(sessionFeature("tutorials")).toBe(false);
+  });
+
+  it("is seeded from the boot payload; backends without /api/me leave it off", async () => {
+    seedSessionIdentity({ user: { slug: "carol" }, features: { plugins: true } });
+    expect(sessionFeature("plugins")).toBe(true);
     resetSessionIdentityForTest();
     mockMe(null, false);
     await loadSessionIdentity("http://api");

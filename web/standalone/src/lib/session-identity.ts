@@ -8,7 +8,8 @@
  * the pre-auth slug fallback in config.ts stays in effect.
  *
  * The same payload carries `features`: the backend's per-caller feature
- * toggles (`{ plugins: true, tutorials: false, … }`). The editor only reads
+ * toggles (`{ plugins: true, mcp: false, … }`), and `tutorials`: whether the
+ * deployment runs tutorials. The editor only reads
  * them to decide what to show (the plugin and tutorial menus); the backend
  * re-checks every call. No payload or no entry reads as off.
  */
@@ -80,9 +81,12 @@ export function useSessionFeature(name: string): boolean {
 function adoptFeatures(body: unknown): void {
   const map = (body as { features?: unknown } | null)?.features;
   if (!map || typeof map !== "object") return;
-  features = Object.fromEntries(
-    Object.entries(map as Record<string, unknown>).map(([k, v]) => [k, v === true]),
-  );
+  features = {
+    ...Object.fromEntries(Object.entries(map as Record<string, unknown>).map(([k, v]) => [k, v === true])),
+    // Tutorials are not a toggle since 2026-12-03: the payload says whether the
+    // deployment runs them (`tutorials`), read here like a feature.
+    ...((body as { tutorials?: unknown }).tutorials === true ? { tutorials: true } : {}),
+  };
   for (const listener of featureListeners) listener();
 }
 
