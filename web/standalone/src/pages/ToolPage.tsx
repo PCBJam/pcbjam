@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useParams, useSearchParams } from "react-router-dom";
-import { parseToolParam, toolForFile, type Tool } from "@pcbjam/shared";
+import { parseToolParam, projectPath, toolForFile, type Tool } from "@pcbjam/shared";
 import { Loader2 } from "lucide-react";
 import {
   createProjectFileIfMissing,
@@ -15,9 +15,10 @@ import {
   useSourceDescriptor,
 } from "@/lib/api";
 import { narrowBootForViewer } from "@/lib/boot-payload";
-import { API_BASE_URL, currentScope, docSourceConfig } from "@/lib/config";
+import { API_BASE_URL, APP_URL, currentScope, docSourceConfig } from "@/lib/config";
 import { withCopyParam } from "@/lib/copy-context";
 import { forkOfferApplies, forkSessionKey, readForkOffer } from "@/lib/fork-offer";
+import { redirectTargetFor } from "@/lib/redirect";
 import {
   copyForcesReadOnly,
   copyNotReady,
@@ -106,6 +107,18 @@ export function ToolPage() {
     return () => configureGitProvenance(null);
   }, [provenanceCopyId, slug]);
 
+  // A project the backend does not show this visitor (it is missing, or private: both answer
+  // 404, "project not found" in lib/project-source.ts) is told by its page in the app, which
+  // has the "Project not found" page. The visitor goes there (replace: Back does not return
+  // here). Null on a build with no app beside it: that one keeps the line at the bottom.
+  const notFoundTarget =
+    tool && !data && params.scope && (error as Error | null)?.message === "project not found"
+      ? redirectTargetFor(APP_URL, projectPath(params.scope, slug))
+      : null;
+  useEffect(() => {
+    if (notFoundTarget) window.location.replace(notFoundTarget);
+  }, [notFoundTarget]);
+
   if (!tool) {
     return (
       <div className="container py-10 text-destructive">
@@ -114,10 +127,11 @@ export function ToolPage() {
     );
   }
 
-  if (isLoading) {
+  if (isLoading || notFoundTarget) {
     // Same look as WasmTool's boot overlay so the boot-request wait, the
     // download screen and the editor read as ONE continuous load (no white
-    // flash between them).
+    // flash between them). Also while the visitor is on the way to the app's
+    // "Project not found" page.
     return (
       <div className="fixed inset-0 flex flex-col items-center justify-center gap-3 bg-[#1a1a2e] text-white">
         <Loader2 className="animate-spin" size={32} />
