@@ -125,7 +125,10 @@ export function ToolPage() {
       </div>
     );
   }
-  if (error || !data) {
+  // Only without data: a later refetch that fails (the API answers 503 during a maintenance
+  // window, a network drop) keeps the data it had, and must not take the editor off the page.
+  // The wasm runtime boots once per page; a WasmTool mounted again finds no #canvas.
+  if (!data) {
     return (
       <div className="container py-10 text-destructive">
         {(error as Error)?.message ?? "project not found"}

@@ -74,7 +74,19 @@ export function SiteStatusGate() {
         view={view}
         logo={
           <span className="inline-flex items-center gap-2.5 text-2xl font-semibold tracking-tight">
-            <img src="/favicon.svg" alt="" className="h-8 w-auto" />
+            {/* The site's mark, from the web app where there is one (the editor's own
+                favicon is a plain chip); the chip when that cannot be loaded. */}
+            <img
+              src={app ? `${app}/brand/favicon.svg` : "/favicon.svg"}
+              alt=""
+              className="h-8 w-auto"
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (img.dataset.fallback) return;
+                img.dataset.fallback = "1";
+                img.src = "/favicon.svg";
+              }}
+            />
             PCBJam
           </span>
         }
