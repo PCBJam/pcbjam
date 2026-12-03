@@ -164,6 +164,9 @@ jobs:
         with:
           name: wasm-output
           if-no-files-found: error
+          # Not lower: later runs download it (the green reuse above, release.yml,
+          # the root repo's plugin-platform.yml). An expired one means a full run.
+          retention-days: 24
           path: output/
 
   build-and-test:
@@ -343,6 +346,9 @@ jobs:
         with:
           name: wasm-output
           if-no-files-found: error
+          # Not lower: later runs download it (the green reuse, release.yml, the root
+          # repo's plugin-platform.yml). An expired one means a full run.
+          retention-days: 24
           path: |
             output/*.js
             output/*.wasm
@@ -734,11 +740,14 @@ jobs:
             -f description="$KEY" -f target_url="$RUN_URL" >/dev/null
           echo "marked $SHA green ($KEY)"
 
+      # Only a failed run's logs are worth keeping, and not for long (~22 GB when
+      # every run kept them for the 90-day default).
       - name: Upload test logs & screenshots
-        if: always() && inputs.run_tests
+        if: failure() && inputs.run_tests
         uses: actions/upload-artifact@v4
         with:
           name: ubicloud-e2e-${{ github.run_id }}
+          retention-days: 7
           path: |
             tests/logs/**
             tests/test-results/**
