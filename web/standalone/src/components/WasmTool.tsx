@@ -2758,7 +2758,10 @@ export function WasmTool({
   }, [ready, chromeLayout]);
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#1a1a2e]" style={{
+    <div className="relative w-screen overflow-hidden bg-[#1a1a2e]" style={{
+      // The window below the maintenance bar, when one shows (SiteStatusGate).
+      marginTop: "var(--site-status-top, 0px)",
+      height: "calc(100vh - var(--site-status-top, 0px))",
       // What covers the window's right edge: the plugin manager's sidebar, and the panels docked right.
       "--plugin-sidebar-offset": `calc(${ready && pluginPocEnabled && pluginView?.kind === 'manager' ? "min(360px, 90vw)" : "0px"} + ${docked.right}px)`,
       // Fork on edit: where the drawing area starts while KiCad's toolbars are shown to a viewer.

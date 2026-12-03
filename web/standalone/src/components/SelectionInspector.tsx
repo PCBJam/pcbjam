@@ -201,16 +201,20 @@ export function SelectionInspector({
                   {s.title}
                 </div>
               </Tip>
-              {s.rows.map((r, i) => (
-                <div key={i} className="mt-0.5 flex items-baseline gap-2 text-[11px]">
-                  <span className="w-20 shrink-0 text-neutral-400 dark:text-white/40">
-                    {r.label}
-                  </span>
-                  <span className="min-w-0 break-words text-neutral-800 dark:text-white/85">
-                    {r.value}
-                  </span>
-                </div>
-              ))}
+              {/* One grid per item: the label column is as wide as the longest label (a field
+                  name such as MAXIMUM_PACKAGE_HEIGHT), up to 45%, and a longer one wraps. */}
+              <div className="mt-0.5 grid grid-cols-[fit-content(45%)_minmax(0,1fr)] items-baseline gap-x-2 gap-y-0.5 text-[11px]">
+                {s.rows.map((r, i) => (
+                  <React.Fragment key={i}>
+                    <span data-testid="inspector-label" className="min-w-0 [overflow-wrap:anywhere] text-neutral-400 dark:text-white/40">
+                      {r.label}
+                    </span>
+                    <span className="min-w-0 break-words text-neutral-800 dark:text-white/85">
+                      {r.value}
+                    </span>
+                  </React.Fragment>
+                ))}
+              </div>
             </div>
           ))}
           {count > MAX_ITEMS && (
