@@ -140,7 +140,7 @@ export type PluginView =
 export const localPluginLab = import.meta.env.DEV && import.meta.env.VITE_PLUGIN_POC === "1";
 /**
  * Hosted mode: plugins come from the backend's plugin platform. Whether they
- * are on at all is the backend's `plugins` toggle for this session
+ * are on at all is what the backend says the deployment runs
  * (`useSessionFeature("plugins")`), read at runtime — every build is the same.
  */
 export const hostedPlugins = !localPluginLab;
