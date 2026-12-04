@@ -695,7 +695,24 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             }
         }
         if( q.empty() )
+        {
+            // Pure VIPPO via directly on pad with no outgoing track yet: bind to the via so
+            // PNS can launch or land on B.Cu without dropping a duplicate transition via!
+            for( PCB_VIA* v : netVias )
+            {
+                if( nearPt( pad->GetPosition(), v->GetPosition() ) )
+                {
+                    if( PNS::ITEM* viaItem = router.GetWorld()->FindItemByParent( v ) )
+                    {
+                        out.item = viaItem;
+                        out.pos = v->GetPosition();
+                        out.hasVia = true;
+                        break;
+                    }
+                }
+            }
             return out;
+        }
 
         // Find the dangling tip endpoint (degree 1 in this stub component, farthest from pad)
         double bestDist = -1.0;
@@ -992,6 +1009,12 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 }
             }
         }
+    }
+
+    if( !finished || iface.refused )
+    {
+        emitPnsFailureJson( board, iface, router, "arrive", -1, to, router.GetCurrentLayer(), iface.allowedNets, shove,
+                            "Diff pair blocked before reaching target " + padKey( pads[1] ) );
     }
 
     router.CommitRouting();
