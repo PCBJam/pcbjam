@@ -58,6 +58,7 @@
 #include "plugin_placement.h"
 #include "plugin_edits.h"
 #include "timer_park.h"
+#include "dock_room.h"
 
 using namespace emscripten;
 
@@ -266,6 +267,12 @@ static struct
 
 static bool chromeSkipsPane( const wxAuiPaneInfo& aPane )
 {
+    // The room for the page's docked panels (dock_room.h) is not KiCad's chrome: hiding
+    // it with the chrome would put the page's panel over the drawing area, and the viewer
+    // layout would count the shown pane as a fault and close it on every idle pass.
+    if( pcbjam_dock_room::isPlaceholder( aPane ) )
+        return true;
+
     // keep the central editor canvas (named "DrawFrame" in both editors)
     return aPane.dock_direction == wxAUI_DOCK_CENTER || aPane.name == wxT( "DrawFrame" );
 }
@@ -361,6 +368,7 @@ static bool chromeSet( wxFrame* frame, bool aShow )
             }
         }
 
+        pcbjam_dock_room::recheck( frame, mgr );
         mgr->Update();
     }
 
@@ -805,6 +813,7 @@ static bool viewerLayoutApply( wxFrame* aFrame )
         }
     }
 
+    pcbjam_dock_room::recheck( aFrame, mgr );
     mgr->Update();
     aFrame->SendSizeEvent();
 
@@ -925,6 +934,10 @@ static bool kicadSetViewerLayout()
 /// pcbjam_editor_events.h). Strong definition of the weak hook.
 extern "C" void pcbjam_toolbars_recreated( wxWindow* aFrame )
 {
+    // Every session: the room for the page's docked panels stays where it belongs (a
+    // viewer layout checks it again in its own repair below).
+    pcbjam_dock_room::recheckAndLayOut( dynamic_cast<wxFrame*>( aFrame ) );
+
     if( !s_viewerLayout.active || aFrame != s_viewerLayout.frame )
         return;
 
@@ -971,6 +984,19 @@ static std::string kicadViewerLayoutState()
 
     out["ok"] = frame && s_viewerLayout.active && out["faults"].empty();
     return out.dump();
+}
+
+/// Room for the page's docked panels (dock_room.h): the widths of the left and the right
+/// side in px. Only the frames that get a viewer layout get it (the PCB and the schematic
+/// editor); any other frame answers { ok: false } and the page narrows the frame instead.
+static std::string kicadSetDockRoom( int aLeft, int aRight )
+{
+    return pcbjam_dock_room::set( viewerLayoutFrame(), aLeft, aRight );
+}
+
+static std::string kicadDockRoomState()
+{
+    return pcbjam_dock_room::describe( viewerLayoutFrame() );
 }
 
 /// 1: the engine reports blocked actions ({ type: "blocked" } editor events) and
@@ -1654,6 +1680,8 @@ EMSCRIPTEN_BINDINGS(kicad_editor) {
     function("kicadSetReadOnly", &kicadSetReadOnly);
     function("kicadSetViewerLayout", &kicadSetViewerLayout);
     function("kicadViewerLayoutState", &kicadViewerLayoutState);
+    function("kicadSetDockRoom", &kicadSetDockRoom);
+    function("kicadDockRoomState", &kicadDockRoomState);
     function("kicadViewerLayoutVersion", &kicadViewerLayoutVersion);
     function("kicadViewerLayoutTest", &kicadViewerLayoutTest);
 

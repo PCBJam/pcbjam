@@ -93,6 +93,7 @@
     // mechanism. The FIFO drains, in order, once kicadOpenFileBusy clears.
     MUTATOR_NAMES: [
       "kicadSetChrome", "kicadSetReadOnly", "kicadSetViewerLayout",
+      "kicadSetDockRoom",
       "kicadCollabApply", "kicadCollabApplyItems",
       "kicadCollabSnapshot", "kicadCollabSnapshotItems",
       "kicadCollabPresenceStart", "kicadCollabSetRemote",

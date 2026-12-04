@@ -1,44 +1,94 @@
 import * as React from "react";
 import { Button, cn } from "@pcbjam/ui";
-import { DOCK_TABS_H, panelDock, usePanelDock, type DockSide } from "./panel-dock";
+import { requestDockRoom } from "./dock-room";
+import { refreshDockYield, startDockYield } from "./dock-yield";
+import { DOCK_SPACER_Z, DOCK_TABS_H, panelDock, usePanelDock, type DockSide } from "./panel-dock";
 
 /**
- * The docked sides' own chrome (overlay-system 0008): the backdrop under the docked panels,
- * the tab strip when two or more share a side, and the inner edge that resizes the side. The
- * panels place themselves (useDockedStyle).
+ * The docked sides' own chrome (overlay-system 0008): the backdrop under the docked panels
+ * (DockBackdrops), the tab strip when two or more share a side, and the inner edge that
+ * resizes the side (DockSides). The panels place themselves (useDockedStyle). All of it takes
+ * its place from the side's box (panelDock.box), which the editor decides in spacer mode
+ * (overlay-system 0009).
+ *
+ * In spacer mode every docked surface has the same z-index, below wx's dialogs, so the order
+ * in the page decides who is on top: the backdrops are rendered before the panels, the tab
+ * strips and the edges after them.
  */
-export function DockSides() {
+const sides = ["left", "right"] as const;
+
+/** In spacer mode the stack is the page's order (see above); in inset mode the 0008 layers. */
+const layer = (insetClass: string): { className: string; style: React.CSSProperties } =>
+  panelDock.mode() === "spacer" ? { className: "", style: { zIndex: DOCK_SPACER_Z } } : { className: insetClass, style: {} };
+
+export function DockBackdrops() {
   usePanelDock();
   return (
     <>
-      {(["left", "right"] as const).map((side) => (panelDock.width(side) > 0 ? <Side key={side} side={side} /> : null))}
+      {sides.map((side) => {
+        const box = panelDock.box(side);
+        if (!box) return null;
+        const z = layer("z-30");
+        return (
+          <div
+            key={side}
+            aria-hidden="true"
+            data-dock-surface=""
+            data-testid={`dock-backdrop-${side}`}
+            className={cn(
+              "absolute bg-white dark:bg-neutral-950",
+              z.className,
+              side === "left" ? "border-r" : "border-l",
+              "border-black/10 dark:border-white/15",
+            )}
+            style={{ left: box.x, top: box.y, width: box.width, height: box.height, ...z.style }}
+          />
+        );
+      })}
+    </>
+  );
+}
+
+export function DockSides() {
+  const dock = usePanelDock();
+  // Spacer mode: a wx dialog or pop-up that lies over a docked side gets the clicks there.
+  React.useEffect(() => (dock.mode === "spacer" ? startDockYield() : undefined), [dock.mode]);
+  React.useEffect(() => {
+    if (dock.mode === "spacer") refreshDockYield();
+  });
+  return (
+    <>
+      {sides.map((side) => (panelDock.box(side) ? <Side key={side} side={side} /> : null))}
     </>
   );
 }
 
 function Side({ side }: { side: DockSide }) {
   const width = panelDock.width(side);
+  const box = panelDock.box(side)!;
+  const spacer = panelDock.mode() === "spacer";
   const { ids, active, titles } = panelDock.tabs(side);
   const drag = React.useRef<{ x: number; width: number } | null>(null);
-  const edge: React.CSSProperties = side === "left" ? { left: width - 3 } : { right: width - 3 };
+  // Spacer mode: the edge lies inside the side (its 6 px next to the editor), so it is never
+  // over a control of KiCad's. Inset mode: on the border, half over the editor, as in 0008.
+  const edgeLeft = spacer
+    ? side === "left" ? box.x + box.width - 6 : box.x
+    : side === "left" ? box.x + box.width - 3 : box.x - 3;
+  const tabsZ = layer("z-40");
+  const edgeZ = layer("z-[41]");
   return (
     <>
-      <div
-        aria-hidden="true"
-        className={cn(
-          "absolute inset-y-0 z-30 bg-white dark:bg-neutral-950",
-          side === "left" ? "left-0 border-r" : "right-0 border-l",
-          "border-black/10 dark:border-white/15",
-        )}
-        style={{ width }}
-      />
       {ids.length > 1 && (
         <div
           role="tablist"
           aria-label={`Panels docked ${side}`}
+          data-dock-surface=""
           data-testid={`dock-tabs-${side}`}
-          className="absolute top-0 z-40 flex items-end gap-0.5 overflow-x-auto border-b border-black/10 bg-neutral-100 px-1 dark:border-white/15 dark:bg-neutral-900"
-          style={{ [side]: 0, width, height: DOCK_TABS_H }}
+          className={cn(
+            "absolute flex items-end gap-0.5 overflow-x-auto border-b border-black/10 bg-neutral-100 px-1 dark:border-white/15 dark:bg-neutral-900",
+            tabsZ.className,
+          )}
+          style={{ left: box.x, top: box.y, width: box.width, height: DOCK_TABS_H, ...tabsZ.style }}
         >
           {ids.map((id) => (
             <Button
@@ -68,9 +118,13 @@ function Side({ side }: { side: DockSide }) {
         aria-label={`Resize the ${side} side`}
         aria-valuenow={width}
         tabIndex={0}
+        data-dock-surface=""
         data-testid={`dock-edge-${side}`}
-        className="absolute inset-y-0 z-[41] w-1.5 cursor-col-resize hover:bg-sky-500/40 focus-visible:bg-sky-500/60 focus-visible:outline-none"
-        style={{ ...edge, touchAction: "none" }}
+        className={cn(
+          "absolute w-1.5 cursor-col-resize hover:bg-sky-500/40 focus-visible:bg-sky-500/60 focus-visible:outline-none",
+          edgeZ.className,
+        )}
+        style={{ left: edgeLeft, top: box.y, height: box.height, touchAction: "none", ...edgeZ.style }}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -100,11 +154,16 @@ function Side({ side }: { side: DockSide }) {
 }
 
 /**
- * The room the docked sides take, for the editor's box; and, whenever it changes, a window
- * 'resize' so wx sizes its main window to the box again (wx.js's __wxViewportSize).
+ * The room the docked sides take (`left`, `right`), and how much of it the editor's box
+ * gives up (`inset`).
+ *
+ * Inset mode: the box is narrowed by the widths, and whenever they change a window 'resize'
+ * makes wx size its main window to the box again (wx.js's __wxViewportSize).
+ * Spacer mode: the box keeps the whole window (inset 0) and the editor is told the widths; it
+ * lays its own window out again, so no 'resize' is sent.
  */
-export function useDockedRoom(): { left: number; right: number } {
-  usePanelDock();
+export function useDockedRoom(): { left: number; right: number; inset: { left: number; right: number } } {
+  const { mode } = usePanelDock();
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
     const onResize = () => setTick((t) => t + 1);
@@ -115,6 +174,7 @@ export function useDockedRoom(): { left: number; right: number } {
   const right = panelDock.width("right");
   const first = React.useRef(true);
   React.useEffect(() => {
+    if (mode !== "inset") return;
     if (first.current) {
       first.current = false;
       if (!left && !right) return;
@@ -122,6 +182,11 @@ export function useDockedRoom(): { left: number; right: number } {
     // After this render has resized the box; one per frame while a side is dragged.
     const raf = requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
     return () => cancelAnimationFrame(raf);
-  }, [left, right]);
-  return { left, right };
+  }, [left, right, mode]);
+  // A layout effect: the editor mostly answers at once, and the panel then gets its box in
+  // the same frame it docks in (until then it is not shown, see dockedStyle).
+  React.useLayoutEffect(() => {
+    if (mode === "spacer") requestDockRoom(left, right);
+  }, [left, right, mode]);
+  return { left, right, inset: mode === "inset" ? { left, right } : { left: 0, right: 0 } };
 }

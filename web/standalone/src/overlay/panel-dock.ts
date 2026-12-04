@@ -2,15 +2,31 @@ import * as React from "react";
 
 /**
  * Docked panels (overlay-system 0008): a floating panel can dock to the window's left or right
- * side, where it takes the whole height and the editor shrinks to make room. Panels docked to
- * the same side share it as tabs. Docking only moves the panel's box: its element stays where
- * it is in the page, so a plugin's iframe keeps running.
+ * side, where the editor makes room for it. Panels docked to the same side share it as tabs.
+ * Docking only moves the panel's box: its element stays where it is in the page, so a
+ * plugin's iframe keeps running.
  *
- * The editor's box (WasmTool's `data-wx-viewport`) is the window minus the docked widths; wx
- * sizes its main window from that box, and a window 'resize' tells it to look again.
+ * A side gets its room in one of two ways (overlay-system 0009):
+ * - "spacer": the editor keeps the whole window and lays an empty placeholder into its own
+ *   layout for each side (overlay/dock-room.ts). KiCad's top toolbars and its message panel
+ *   span the window, and the docked panel is drawn on the placeholder's box, between them.
+ *   The schematic and the PCB editor.
+ * - "inset": the editor's box (WasmTool's `data-wx-viewport`) is the window minus the docked
+ *   widths, and the side takes the whole height. Every other tool, and the fallback.
  */
 
 export type DockSide = "left" | "right";
+export type DockMode = "inset" | "spacer";
+
+/** A box in the px of the element the panels are placed in (the editor shell's root). */
+export interface DockRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type DockRects = Record<DockSide, DockRect | null>;
 
 interface SideState {
   width: number;
@@ -26,6 +42,10 @@ interface DockState {
   titles: Record<string, string>;
   /** Panels on screen now: a side shows only those (a closed panel keeps its place). */
   mounted: ReadonlySet<string>;
+  /** How a side gets its room. Not kept: every boot asks the editor (dock-room.ts). */
+  mode: DockMode;
+  /** Spacer mode: each side's box as the editor laid it out; null until it has answered. */
+  rects: DockRects;
 }
 
 const DOCK_KEY = "pcbjam:panel-dock";
@@ -33,11 +53,24 @@ export const DOCK_DEFAULT_W = 360;
 export const DOCK_MIN_W = 260;
 /** The tab strip's height, shown when two or more panels share a side. */
 export const DOCK_TABS_H = 32;
+/**
+ * Spacer mode: where a docked side is in the page's stack. Above the editor's main window,
+ * below the element wx puts its dialogs, tool windows and pop-ups in (z-index 1): a dialog
+ * that reaches over a docked panel shows on top of it, as over one of KiCad's own panes.
+ */
+export const DOCK_SPACER_Z = 0;
 
 const emptySide = (): SideState => ({ width: DOCK_DEFAULT_W, tabs: [], active: null });
 
 function restore(): DockState {
-  const base: DockState = { left: emptySide(), right: emptySide(), titles: {}, mounted: new Set() };
+  const base: DockState = {
+    left: emptySide(),
+    right: emptySide(),
+    titles: {},
+    mounted: new Set(),
+    mode: "inset",
+    rects: { left: null, right: null },
+  };
   try {
     const v = JSON.parse(localStorage.getItem(DOCK_KEY) ?? "null") as Partial<DockState> | null;
     for (const side of ["left", "right"] as const) {
@@ -82,6 +115,18 @@ const activeOf = (side: DockSide) => {
   const tabs = shownTabs(state[side]);
   return tabs.includes(state[side].active ?? "") ? state[side].active : (tabs[0] ?? null);
 };
+/**
+ * The side's box: the editor's placeholder in spacer mode (null until the editor has said
+ * where it is), the window's edge over its whole height in inset mode. Null with nothing shown.
+ */
+const boxOf = (side: DockSide): DockRect | null => {
+  const width = widthOf(side);
+  if (!width) return null;
+  if (state.mode === "spacer") return state.rects[side];
+  return { x: side === "left" ? 0 : window.innerWidth - width, y: 0, width, height: window.innerHeight };
+};
+const sameRect = (a: DockRect | null, b: DockRect | null) =>
+  a === b || (!!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
 
 export const panelDock = {
   get: () => state,
@@ -90,6 +135,17 @@ export const panelDock = {
     return state.left.tabs.includes(id) ? "left" : state.right.tabs.includes(id) ? "right" : null;
   },
   width: widthOf,
+  box: boxOf,
+  mode: (): DockMode => state.mode,
+  /** Changing the mode forgets the boxes: they belong to the editor's layout of that moment. */
+  setMode(mode: DockMode) {
+    if (state.mode !== mode) set({ mode, rects: { left: null, right: null } }, false);
+  },
+  /** Spacer mode: where the editor laid the placeholders out. */
+  setRects(rects: DockRects) {
+    if (sameRect(state.rects.left, rects.left) && sameRect(state.rects.right, rects.right)) return;
+    set({ rects: { left: rects.left, right: rects.right } }, false);
+  },
   /** The side's shown tabs, with their names, and the one in front. */
   tabs(side: DockSide) {
     return { ids: shownTabs(state[side]), active: activeOf(side), titles: state.titles };
@@ -145,16 +201,25 @@ export function useDockedStyle(id: string): React.CSSProperties | null {
   }, []);
   const side = panelDock.sideOf(id);
   if (!side) return null;
-  const width = widthOf(side);
+  return dockedStyle(id, side);
+}
+
+/** useDockedStyle without the hook: the box of a panel docked to `side`. */
+export function dockedStyle(id: string, side: DockSide): React.CSSProperties {
+  const box = boxOf(side);
+  // Spacer mode before the editor has answered: over the toolbars for a moment is worse than
+  // not there for a moment.
+  if (!box) return { display: "none" };
   const { ids, active } = panelDock.tabs(side);
   const top = ids.length > 1 ? DOCK_TABS_H : 0;
   return {
-    left: side === "left" ? 0 : window.innerWidth - width,
-    top,
-    width,
-    height: window.innerHeight - top,
+    left: box.x,
+    top: box.y + top,
+    width: box.width,
+    height: Math.max(0, box.height - top),
     maxHeight: "none",
     borderRadius: 0,
+    ...(state.mode === "spacer" ? { zIndex: DOCK_SPACER_Z } : {}),
     display: active === id ? undefined : "none",
   };
 }
