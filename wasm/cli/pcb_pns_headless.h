@@ -1,0 +1,2045 @@
+// Stock KiCad 10 headless PNS driver v2 (wasm/cli layer only — zero upstream KiCad edits).
+// Supports:
+//   --probe-diff-pair / --pns-pair : waypoint-guided coupled diff-pair routing (walkaround or shove)
+//   --pns-route                    : waypoint-guided single-net routing (walkaround or shove)
+//   --pns-optimize                 : PNS::OPTIMIZER smoothing & collinear/obtuse merge post-pass
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include <router/pns_arc.h>
+#include <router/pns_kicad_iface.h>
+#include <router/pns_line.h>
+#include <router/pns_line_placer.h>
+#include <router/pns_meander.h>
+#include <router/pns_meander_placer_base.h>
+#include <router/pns_node.h>
+#include <router/pns_optimizer.h>
+#include <router/pns_router.h>
+#include <router/pns_routing_settings.h>
+#include <router/pns_sizes_settings.h>
+#include <router/pns_topology.h>
+
+static PCB_LAYER_ID parseCopperLayer( BOARD* board, const std::string& name, bool& ok )
+{
+    ok = false;
+    if( !board || name.empty() )
+        return UNDEFINED_LAYER;
+    PCB_LAYER_ID id = board->GetLayerID( wxString::FromUTF8( name ) );
+    if( id != UNDEFINED_LAYER && IsCopperLayer( id ) && board->GetEnabledLayers().Contains( id ) )
+    {
+        ok = true;
+        return id;
+    }
+    return UNDEFINED_LAYER;
+}
+
+static std::string pnsItemKindName( PNS::ITEM::PnsKind k )
+{
+    switch( k )
+    {
+    case PNS::ITEM::SEGMENT_T: return "track";
+    case PNS::ITEM::ARC_T:     return "arc";
+    case PNS::ITEM::VIA_T:     return "via";
+    case PNS::ITEM::SOLID_T:   return "pad";
+    default:                   return "item";
+    }
+}
+
+static void emitPnsFailureJson( BOARD* board, PNS_KICAD_IFACE& iface, PNS::ROUTER& router,
+                                const char* stage, int stepIdx, const VECTOR2I& at,
+                                int pnsLayer, const std::unordered_set<int>& allowedNets,
+                                bool shove, const std::string& detail = "" )
+{
+    nlohmann::json out = nlohmann::json::object();
+    out["stage"] = stage;
+    if( stepIdx >= 0 ) out["step"] = stepIdx;
+    out["at"] = { std::round( (double) at.x / 1e3 ) / 1e3, std::round( (double) at.y / 1e3 ) / 1e3 };
+
+    // On mid-route / arrival / connect failures, inspect where the PNS placer head actually stopped
+    // rather than only scanning around the final target endpoint!
+    VECTOR2I scanAt = at;
+    if( router.Placer() && stage
+        && ( std::strcmp( stage, "step" ) == 0 || std::strcmp( stage, "arrive" ) == 0
+             || std::strcmp( stage, "connect" ) == 0 ) )
+    {
+        const VECTOR2I head = router.Placer()->CurrentEnd();
+        if( head.x != 0 || head.y != 0 )
+        {
+            out["headAt"] = { std::round( (double) head.x / 1e3 ) / 1e3,
+                              std::round( (double) head.y / 1e3 ) / 1e3 };
+            if( ( head - at ).EuclideanNorm() > 50000.0 )
+                scanAt = head;
+        }
+    }
+
+    PCB_LAYER_ID bl = iface.GetBoardLayerFromPNSLayer( pnsLayer );
+    out["layer"] = ( bl != UNDEFINED_LAYER ) ? board->GetLayerName( bl ).ToStdString( wxConvUTF8 ) : "unknown";
+    out["shove"] = shove;
+    const std::string reason = router.FailureReason().ToStdString( wxConvUTF8 );
+    if( !reason.empty() ) out["reason"] = reason;
+    if( !detail.empty() ) out["detail"] = detail;
+
+    struct Hit { double distMm; std::string net; std::string kind; std::string layer; std::string uuid; bool locked; double x; double y; };
+    std::vector<Hit> hits;
+    const double searchR = 1.2e6; // 1.2 mm
+    // A through-via spans every copper layer, so on switch_layer failures inspect ALL copper layers!
+    const bool anyLayer = ( stage && std::strcmp( stage, "switch_layer" ) == 0 );
+    auto maybeAddDist = [&]( BOARD_CONNECTED_ITEM* item, const VECTOR2I& pos, double d, const char* kind, const std::string& itemLayer, bool sameLayer ) {
+        if( !item || !sameLayer ) return;
+        if( allowedNets.count( item->GetNetCode() ) ) return;
+        if( d > searchR ) return;
+        hits.push_back( {
+            std::round( std::max( 0.0, d ) / 1e3 ) / 1e3,
+            item->GetNetname().ToStdString( wxConvUTF8 ),
+            kind,
+            itemLayer,
+            item->m_Uuid.AsString().ToStdString( wxConvUTF8 ),
+            item->IsLocked(),
+            std::round( (double) pos.x / 1e3 ) / 1e3,
+            std::round( (double) pos.y / 1e3 ) / 1e3
+        } );
+    };
+    for( PCB_TRACK* tr : board->Tracks() )
+    {
+        if( tr->Type() == PCB_VIA_T )
+        {
+            double d = std::max( 0.0, ( tr->GetPosition() - scanAt ).EuclideanNorm()
+                                      - 0.5 * (double) static_cast<PCB_VIA*>( tr )->GetWidth( F_Cu ) );
+            maybeAddDist( tr, tr->GetPosition(), d, "via", "*", true );
+        }
+        else if( tr->Type() == PCB_TRACE_T )
+        {
+            if( !anyLayer && bl != UNDEFINED_LAYER && tr->GetLayer() != bl ) continue;
+            SEG seg( tr->GetStart(), tr->GetEnd() );
+            VECTOR2I near = seg.NearestPoint( scanAt );
+            double d = std::max( 0.0, ( near - scanAt ).EuclideanNorm() - 0.5 * (double) tr->GetWidth() );
+            maybeAddDist( tr, near, d, "track", board->GetLayerName( tr->GetLayer() ).ToStdString( wxConvUTF8 ), true );
+        }
+        else if( tr->Type() == PCB_ARC_T )
+        {
+            if( !anyLayer && bl != UNDEFINED_LAYER && tr->GetLayer() != bl ) continue;
+            auto* arc = static_cast<PCB_ARC*>( tr );
+            VECTOR2I pts[3] = { arc->GetStart(), arc->GetMid(), arc->GetEnd() };
+            VECTOR2I bestP = pts[0];
+            double bestD = 1e18;
+            for( const VECTOR2I& p : pts )
+            {
+                double dd = ( p - scanAt ).EuclideanNorm();
+                if( dd < bestD ) { bestD = dd; bestP = p; }
+            }
+            maybeAddDist( tr, bestP, std::max( 0.0, bestD - 0.5 * (double) tr->GetWidth() ), "arc",
+                          board->GetLayerName( tr->GetLayer() ).ToStdString( wxConvUTF8 ), true );
+        }
+    }
+    for( FOOTPRINT* fp : board->Footprints() )
+    {
+        for( PAD* pad : fp->Pads() )
+        {
+            bool onL = anyLayer || ( bl == UNDEFINED_LAYER ) || pad->IsOnLayer( bl );
+            if( !onL ) continue;
+            // Measure to pad bounding box edge, not just center, so large pads are never missed!
+            const BOX2I bb = pad->GetBoundingBox();
+            const double dx = std::max( 0.0, std::max( (double) ( bb.GetLeft() - scanAt.x ),
+                                                       (double) ( scanAt.x - bb.GetRight() ) ) );
+            const double dy = std::max( 0.0, std::max( (double) ( bb.GetTop() - scanAt.y ),
+                                                       (double) ( scanAt.y - bb.GetBottom() ) ) );
+            const double d = std::hypot( dx, dy );
+            std::string pLayer = pad->IsOnLayer( F_Cu ) ? ( pad->IsOnLayer( B_Cu ) ? "*" : "F.Cu" )
+                                                        : ( pad->IsOnLayer( B_Cu ) ? "B.Cu" : "inner" );
+            maybeAddDist( pad, pad->GetPosition(), d, "pad", pLayer, true );
+        }
+    }
+    std::sort( hits.begin(), hits.end(), []( const Hit& a, const Hit& b ) { return a.distMm < b.distMm; } );
+    nlohmann::json cols = nlohmann::json::array();
+    std::unordered_set<std::string> seenKey;
+    for( const Hit& h : hits )
+    {
+        std::string key = h.net + ":" + h.kind + ":" + h.layer;
+        if( !seenKey.insert( key ).second ) continue;
+        nlohmann::json cj = {
+            { "net", h.net },
+            { "kind", h.kind },
+            { "layer", h.layer },
+            { "uuid", h.uuid },
+            { "locked", h.locked },
+            { "distMm", h.distMm },
+            { "at", { h.x, h.y } }
+        };
+        cols.push_back( cj );
+        if( cols.size() >= 6 ) break;
+    }
+    out["nearby"] = cols;
+    out["colliders"] = cols;
+    std::fprintf( stderr, "PNS_FAIL %s\n", out.dump().c_str() );
+}
+
+// Delegating PNS::RULE_RESOLVER wrapper allowing ANY two explicit net handles (e.g. series-cap halves
+// like Net-(C52-Pad2) + Net-(C53-Pad2) without _P/_N suffixes) to route natively through stock KiCad 10
+// PNS::DIFF_PAIR_PLACER with ZERO upstream KiCad edits.
+class HEADLESS_DP_RULE_RESOLVER : public PNS::RULE_RESOLVER
+{
+public:
+    PNS::RULE_RESOLVER* base = nullptr;
+    PNS::NET_HANDLE overrideP = nullptr;
+    PNS::NET_HANDLE overrideN = nullptr;
+
+    int Clearance( const PNS::ITEM* aA, const PNS::ITEM* aB, bool aUseClearanceEpsilon = true ) override
+    {
+        return base->Clearance( aA, aB, aUseClearanceEpsilon );
+    }
+    bool HasUserDefinedPhysicalConstraint() override { return base->HasUserDefinedPhysicalConstraint(); }
+    PNS::NET_HANDLE DpCoupledNet( PNS::NET_HANDLE aNet ) override
+    {
+        if( overrideP && overrideN )
+        {
+            if( aNet == overrideP ) return overrideN;
+            if( aNet == overrideN ) return overrideP;
+        }
+        return base->DpCoupledNet( aNet );
+    }
+    int DpNetPolarity( PNS::NET_HANDLE aNet ) override
+    {
+        if( overrideP && overrideN )
+        {
+            if( aNet == overrideP ) return 1;
+            if( aNet == overrideN ) return -1;
+        }
+        return base->DpNetPolarity( aNet );
+    }
+    bool DpNetPair( const PNS::ITEM* aItem, PNS::NET_HANDLE& aNetP, PNS::NET_HANDLE& aNetN ) override
+    {
+        if( overrideP && overrideN && aItem )
+        {
+            PNS::NET_HANDLE n = aItem->Net();
+            if( n == overrideP || n == overrideN )
+            {
+                aNetP = overrideP;
+                aNetN = overrideN;
+                return true;
+            }
+        }
+        return base->DpNetPair( aItem, aNetP, aNetN );
+    }
+    int NetCode( PNS::NET_HANDLE aNet ) override { return base->NetCode( aNet ); }
+    wxString NetName( PNS::NET_HANDLE aNet ) override { return base->NetName( aNet ); }
+    bool IsInNetTie( const PNS::ITEM* aA ) override { return base->IsInNetTie( aA ); }
+    bool IsNetTieExclusion( const PNS::ITEM* aItem, const VECTOR2I& aCollisionPos, const PNS::ITEM* aCollidingItem ) override
+    {
+        return base->IsNetTieExclusion( aItem, aCollisionPos, aCollidingItem );
+    }
+    bool IsDrilledHole( const PNS::ITEM* aItem ) override { return base->IsDrilledHole( aItem ); }
+    bool IsNonPlatedSlot( const PNS::ITEM* aItem ) override { return base->IsNonPlatedSlot( aItem ); }
+    bool IsKeepout( const PNS::ITEM* aObstacle, const PNS::ITEM* aItem, bool* aEnforce ) override
+    {
+        return base->IsKeepout( aObstacle, aItem, aEnforce );
+    }
+    bool QueryConstraint( PNS::CONSTRAINT_TYPE aType, const PNS::ITEM* aItemA, const PNS::ITEM* aItemB,
+                          int aLayer, PNS::CONSTRAINT* aConstraint ) override
+    {
+        return base->QueryConstraint( aType, aItemA, aItemB, aLayer, aConstraint );
+    }
+    void ClearCacheForItems( std::vector<const PNS::ITEM*>& aItems ) override { base->ClearCacheForItems( aItems ); }
+    void ClearCaches() override { base->ClearCaches(); }
+    void ClearTemporaryCaches() override { base->ClearTemporaryCaches(); }
+    int ClearanceEpsilon() const override { return base->ClearanceEpsilon(); }
+    const SHAPE_LINE_CHAIN& HullCache( const PNS::ITEM* aItem, int aClearance, int aWalkaroundThickness, int aLayer ) override
+    {
+        return base->HullCache( aItem, aClearance, aWalkaroundThickness, aLayer );
+    }
+};
+
+class HEADLESS_PNS_IFACE : public PNS_KICAD_IFACE
+{
+public:
+    BOARD* targetBoard = nullptr;
+    std::unordered_set<int> allowedNets;
+    bool allowShove = false;
+    HEADLESS_DP_RULE_RESOLVER dpResolver;
+    bool useDpResolver = false;
+    std::unordered_set<BOARD_ITEM*> addedItems;
+    int addedCount = 0;
+    int updatedCount = 0;
+    int removedCount = 0;
+    int collateralCount = 0;
+    bool refused = false;
+
+    PNS::RULE_RESOLVER* GetRuleResolver() override
+    {
+        PNS::RULE_RESOLVER* base = PNS_KICAD_IFACE::GetRuleResolver();
+        if( useDpResolver && base )
+        {
+            dpResolver.base = base;
+            return &dpResolver;
+        }
+        return base;
+    }
+
+    void EraseView() override {}
+    void HideItem( PNS::ITEM* ) override {}
+    void DisplayItem( const PNS::ITEM*, int, bool, int ) override {}
+    void DisplayPathLine( const SHAPE_LINE_CHAIN&, int ) override {}
+    void DisplayRatline( const SHAPE_LINE_CHAIN&, PNS::NET_HANDLE ) override {}
+    bool IsAnyLayerVisible( const PNS_LAYER_RANGE& ) const override { return true; }
+    bool IsItemVisible( const PNS::ITEM* ) const override { return true; }
+    EDA_UNITS GetUnits() const override { return EDA_UNITS::MM; }
+    void UpdateNet( PNS::NET_HANDLE ) override {}
+    void Commit() override {}
+
+    bool isPermitted( BOARD_ITEM* parent, int netCode ) const
+    {
+        if( parent && addedItems.count( parent ) )
+            return true;
+        if( allowedNets.count( netCode ) )
+            return true;
+        if( allowShove && parent && !parent->IsLocked() )
+            return true;
+        return false;
+    }
+
+    void AddItem( PNS::ITEM* candidate ) override
+    {
+        if( !candidate || !targetBoard )
+            return;
+        BOARD_CONNECTED_ITEM* item = createBoardItem( candidate );
+        if( !item )
+            return; // Match stock PNS_KICAD_IFACE::AddItem (some internal markers/zero-len items return nullptr)
+        const int netCode = item->GetNetCode();
+        if( !allowedNets.count( netCode ) && !allowShove )
+        {
+            delete item;
+            std::fprintf( stderr, "REFUSED AddItem net=%d\n", netCode );
+            refused = true;
+            return;
+        }
+        if( !allowedNets.count( netCode ) )
+            collateralCount++;
+        candidate->SetParent( item );
+        targetBoard->Add( item );
+        addedItems.insert( item );
+        addedCount++;
+    }
+
+    void UpdateItem( PNS::ITEM* aItem ) override
+    {
+        BOARD_ITEM* parent = aItem ? aItem->Parent() : nullptr;
+        if( !parent )
+            return;
+        const int netCode = static_cast<BOARD_CONNECTED_ITEM*>( parent )->GetNetCode();
+        if( !isPermitted( parent, netCode ) )
+        {
+            std::fprintf( stderr, "REFUSED UpdateItem net=%d\n", netCode );
+            refused = true;
+            return;
+        }
+        if( !allowedNets.count( netCode ) )
+            collateralCount++;
+        // Update BOARD_ITEM geometry directly (avoid PNS_KICAD_IFACE::modifyBoardItem which dereferences null m_commit in headless mode!).
+        // CRITICAL: PNS layers are 0..N-1 copper indices (NOT PCB_LAYER_ID values: B_Cu=2, In1_Cu=4, In2_Cu=6!).
+        // ALWAYS convert via GetBoardLayerFromPNSLayer(), handle PCB_ARC explicitly, and refuse unknown items!
+        if( aItem->Kind() == PNS::ITEM::SEGMENT_T )
+        {
+            const auto* seg = static_cast<const PNS::SEGMENT*>( aItem );
+            const PCB_LAYER_ID bl = GetBoardLayerFromPNSLayer( seg->Layer() );
+            auto* tr = dynamic_cast<PCB_TRACK*>( parent );
+            if( !tr || bl == UNDEFINED_LAYER )
+            {
+                std::fprintf( stderr, "REFUSED UpdateItem invalid segment/layer pnsLayer=%d\n", seg->Layer() );
+                refused = true;
+                return;
+            }
+            tr->SetStart( seg->Seg().A );
+            tr->SetEnd( seg->Seg().B );
+            tr->SetWidth( seg->Width() );
+            tr->SetLayer( bl );
+            updatedCount++;
+        }
+        else if( aItem->Kind() == PNS::ITEM::ARC_T )
+        {
+            const auto* arc = static_cast<const PNS::ARC*>( aItem );
+            const PCB_LAYER_ID bl = GetBoardLayerFromPNSLayer( arc->Layer() );
+            auto* arcBoard = dynamic_cast<PCB_ARC*>( parent );
+            const auto* arcShape = static_cast<const SHAPE_ARC*>( arc->Shape( -1 ) );
+            if( !arcBoard || !arcShape || bl == UNDEFINED_LAYER )
+            {
+                std::fprintf( stderr, "REFUSED UpdateItem invalid arc/layer pnsLayer=%d\n", arc->Layer() );
+                refused = true;
+                return;
+            }
+            arcBoard->SetStart( VECTOR2I( arcShape->GetP0() ) );
+            arcBoard->SetEnd( VECTOR2I( arcShape->GetP1() ) );
+            arcBoard->SetMid( VECTOR2I( arcShape->GetArcMid() ) );
+            arcBoard->SetWidth( arc->Width() );
+            arcBoard->SetLayer( bl );
+            updatedCount++;
+        }
+        else if( aItem->Kind() == PNS::ITEM::VIA_T )
+        {
+            const auto* via = static_cast<const PNS::VIA*>( aItem );
+            auto* pv = dynamic_cast<PCB_VIA*>( parent );
+            if( !pv )
+            {
+                std::fprintf( stderr, "REFUSED UpdateItem invalid via parent\n" );
+                refused = true;
+                return;
+            }
+            pv->SetPosition( via->Pos() );
+            pv->SetWidth( PADSTACK::ALL_LAYERS, via->Diameter( 0 ) );
+            pv->SetDrill( via->Drill() );
+            updatedCount++;
+        }
+        else
+        {
+            std::fprintf( stderr, "REFUSED UpdateItem unsupported kind=%d\n", (int) aItem->Kind() );
+            refused = true;
+            return;
+        }
+    }
+
+    void RemoveItem( PNS::ITEM* aItem ) override
+    {
+        BOARD_ITEM* parent = aItem ? aItem->Parent() : nullptr;
+        if( !parent || !targetBoard )
+            return;
+        const int netCode = static_cast<BOARD_CONNECTED_ITEM*>( parent )->GetNetCode();
+        if( !isPermitted( parent, netCode ) )
+        {
+            std::fprintf( stderr, "REFUSED RemoveItem net=%d\n", netCode );
+            refused = true;
+            return;
+        }
+        if( !allowedNets.count( netCode ) )
+            collateralCount++;
+        targetBoard->Remove( parent );
+        addedItems.erase( parent );
+        removedCount++;
+    }
+};
+
+struct LockGuard
+{
+    std::vector<std::pair<PCB_TRACK*, bool>> saved;
+    void lockOthers( BOARD* board, const std::unordered_set<int>& allowedNets,
+                     const std::unordered_set<std::string>& extraLocked, bool lockAllOthers )
+    {
+        for( PCB_TRACK* tr : board->Tracks() )
+        {
+            const int code = tr->GetNetCode();
+            const std::string name = tr->GetNetname().ToStdString( wxConvUTF8 );
+            if( allowedNets.count( code ) )
+                continue;
+            if( lockAllOthers || extraLocked.count( name ) )
+            {
+                saved.emplace_back( tr, tr->IsLocked() );
+                tr->SetLocked( true );
+            }
+        }
+    }
+    void restore()
+    {
+        for( auto& kv : saved )
+            kv.first->SetLocked( kv.second );
+        saved.clear();
+    }
+    ~LockGuard() { restore(); }
+};
+
+static int headlessPairProbe( BOARD* board, const char* netName, const char* output, const char* configFile )
+{
+    nlohmann::json plan = { { "reverse", false }, { "steps", nlohmann::json::array() } };
+    if( configFile )
+    {
+        std::ifstream input( configFile );
+        input >> plan;
+        if( !plan.contains( "steps" ) )
+            plan["steps"] = nlohmann::json::array();
+        if( !plan.at( "steps" ).is_array() || plan.at( "steps" ).size() > 64 )
+            return 4;
+    }
+
+    const auto padKey = []( const PAD* pad ) {
+        return ( pad->GetParentFootprint()->GetReference() + "." + pad->GetNumber() ).ToStdString( wxConvUTF8 );
+    };
+
+    std::vector<PAD*> allPads;
+    for( FOOTPRINT* fp : board->Footprints() )
+        for( PAD* pad : fp->Pads() )
+            if( pad->GetNetname() == wxString::FromUTF8( netName ) )
+                allPads.push_back( pad );
+    if( allPads.size() < 2 )
+        return 4;
+
+    std::vector<PAD*> pads;
+    if( plan.contains( "startPad" ) && plan.contains( "endPad" ) )
+    {
+        const std::string sKey = plan.at( "startPad" ).get<std::string>();
+        const std::string eKey = plan.at( "endPad" ).get<std::string>();
+        PAD *sPad = nullptr, *ePad = nullptr;
+        for( PAD* p : allPads )
+        {
+            if( padKey( p ) == sKey ) sPad = p;
+            if( padKey( p ) == eKey ) ePad = p;
+        }
+        if( !sPad || !ePad || sPad == ePad )
+            return 4;
+        pads = { sPad, ePad };
+    }
+    else
+    {
+        if( allPads.size() != 2 )
+            return 4;
+        pads = allPads;
+        if( plan.value( "reverse", false ) )
+            std::reverse( pads.begin(), pads.end() );
+    }
+
+    int netP = 0, netN = 0;
+    NETINFO_ITEM* netInfoP = nullptr;
+    NETINFO_ITEM* netInfoN = nullptr;
+    bool customPair = false;
+    if( plan.contains( "mateNet" ) && !plan.at( "mateNet" ).get<std::string>().empty() )
+    {
+        netInfoP = pads.front()->GetNet();
+        netInfoN = board->FindNet( wxString::FromUTF8( plan.at( "mateNet" ).get<std::string>() ) );
+        if( !netInfoP || !netInfoN || netInfoP == netInfoN )
+            return 4;
+        netP = netInfoP->GetNetCode();
+        netN = netInfoN->GetNetCode();
+        // Only enable custom rule resolver when KiCad's native suffix matcher doesn't recognize the pair
+        int autoP = 0, autoN = 0;
+        if( !DRC_ENGINE::IsNetADiffPair( board, netInfoP, autoP, autoN )
+            || ( autoP != netP && autoN != netP ) || ( autoP != netN && autoN != netN ) )
+        {
+            customPair = true;
+        }
+    }
+    else
+    {
+        if( !DRC_ENGINE::IsNetADiffPair( board, pads.front()->GetNet(), netP, netN ) )
+            return 4;
+    }
+
+    int mateCode = ( pads.front()->GetNetCode() == netP ) ? netN : netP;
+    std::vector<PAD*> matePads;
+    for( FOOTPRINT* fp : board->Footprints() )
+        for( PAD* pad : fp->Pads() )
+            if( pad->GetNetCode() == mateCode )
+                matePads.push_back( pad );
+    if( matePads.size() < 2 )
+        return 4;
+
+    // Honor explicit mateStartPad / mateEndPad when provided (fail closed if invalid); otherwise nearest mate pads.
+    auto findMatePad = [&]( const std::string& key ) -> PAD* {
+        for( PAD* mp : matePads )
+            if( padKey( mp ) == key ) return mp;
+        return nullptr;
+    };
+    auto nearestMate = [&]( const VECTOR2I& refPt, PAD* exclude ) -> PAD* {
+        PAD* best = nullptr;
+        double bestD = 1e18;
+        for( PAD* mp : matePads )
+        {
+            if( mp == exclude ) continue;
+            double d = ( mp->GetPosition() - refPt ).EuclideanNorm();
+            if( d < bestD ) { bestD = d; best = mp; }
+        }
+        return best;
+    };
+    PAD* mateStartPad = nullptr;
+    PAD* mateEndPad = nullptr;
+    if( plan.contains( "mateStartPad" ) && !plan.at( "mateStartPad" ).get<std::string>().empty() )
+    {
+        mateStartPad = findMatePad( plan.at( "mateStartPad" ).get<std::string>() );
+        if( !mateStartPad )
+        {
+            std::fprintf( stderr, "Invalid mateStartPad: %s\n", plan.at( "mateStartPad" ).get<std::string>().c_str() );
+            return 4;
+        }
+    }
+    if( plan.contains( "mateEndPad" ) && !plan.at( "mateEndPad" ).get<std::string>().empty() )
+    {
+        mateEndPad = findMatePad( plan.at( "mateEndPad" ).get<std::string>() );
+        if( !mateEndPad )
+        {
+            std::fprintf( stderr, "Invalid mateEndPad: %s\n", plan.at( "mateEndPad" ).get<std::string>().c_str() );
+            return 4;
+        }
+    }
+    if( !mateStartPad ) mateStartPad = nearestMate( pads[0]->GetPosition(), mateEndPad );
+    if( !mateEndPad ) mateEndPad = nearestMate( pads[1]->GetPosition(), mateStartPad );
+    if( !mateStartPad || !mateEndPad || mateStartPad == mateEndPad )
+        return 4;
+
+    const bool shove = plan.value( "shove", false );
+    std::unordered_set<std::string> lockedNets;
+    if( plan.contains( "lockedNets" ) && plan["lockedNets"].is_array() )
+        for( const auto& ln : plan["lockedNets"] )
+            lockedNets.insert( ln.get<std::string>() );
+
+    HEADLESS_PNS_IFACE iface;
+    iface.targetBoard = board;
+    iface.allowedNets = { netP, netN };
+    iface.allowShove = shove;
+    if( customPair )
+    {
+        iface.dpResolver.overrideP = netInfoP;
+        iface.dpResolver.overrideN = netInfoN;
+        iface.useDpResolver = true;
+    }
+
+    LockGuard lockGuard;
+    lockGuard.lockOthers( board, iface.allowedNets, lockedNets, !shove );
+
+    PNS::ROUTING_SETTINGS settings( nullptr, "" );
+    settings.SetMode( shove ? PNS::RM_Shove : PNS::RM_Walkaround );
+    settings.SetFixAllSegments( true );
+    settings.SetAllowDRCViolations( false );
+    settings.SetOptimizerEffort( PNS::OE_MEDIUM );
+
+    PNS::ROUTER router;
+    iface.SetBoard( board );
+    router.SetInterface( &iface );
+    router.LoadSettings( &settings );
+    router.SetMode( PNS::PNS_MODE_ROUTE_DIFF_PAIR );
+    router.SyncWorld();
+    if( customPair )
+        router.GetWorld()->SetRuleResolver( iface.GetRuleResolver() );
+
+    // Resolve a pad to its dangling fanout-track tip (if already fanned out) so KiCad's
+    // DIFF_PAIR_PLACER::FindDpPrimitivePair can launch from and land on BGA/QFN fanout exits!
+    struct DpEndpoint
+    {
+        PNS::ITEM*   item = nullptr;
+        VECTOR2I     pos;
+        PCB_LAYER_ID layer = F_Cu;
+        bool         isFanTip = false;
+        bool         hasVia = false;
+    };
+    auto resolveDpEndpoint = [&]( PAD* pad ) -> DpEndpoint {
+        DpEndpoint out;
+        out.item = router.GetWorld()->FindItemByParent( pad );
+        out.pos = pad->GetPosition();
+        out.layer = pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu;
+        const int nc = pad->GetNetCode();
+        std::vector<PCB_TRACK*> netTracks;
+        std::vector<PCB_VIA*>   netVias;
+        for( PCB_TRACK* tr : board->Tracks() )
+        {
+            if( tr->GetNetCode() != nc )
+                continue;
+            if( tr->Type() == PCB_VIA_T )
+                netVias.push_back( static_cast<PCB_VIA*>( tr ) );
+            else if( tr->Type() == PCB_TRACE_T )
+                netTracks.push_back( tr );
+        }
+        if( netTracks.empty() )
+        {
+            for( PCB_VIA* v : netVias )
+                if( ( v->GetPosition() - pad->GetPosition() ).EuclideanNorm() <= 15000.0 )
+                {
+                    out.hasVia = true;
+                    break;
+                }
+            return out;
+        }
+
+        // BFS from pad along same-net tracks & vias to find the connected fanout stub chain
+        constexpr double tolNm = 15000.0; // 0.015 mm
+        auto nearPt = [&]( const VECTOR2I& p1, const VECTOR2I& p2 ) {
+            return ( p1 - p2 ).EuclideanNorm() <= tolNm;
+        };
+        bool padHasVia = false;
+        for( PCB_VIA* v : netVias )
+            if( nearPt( v->GetPosition(), pad->GetPosition() ) ) { padHasVia = true; break; }
+        auto touchesPad = [&]( const VECTOR2I& pt, PCB_LAYER_ID lay ) -> bool {
+            return ( padHasVia || pad->IsOnLayer( lay ) ) && nearPt( pt, pad->GetPosition() );
+        };
+
+        std::vector<bool> vis( netTracks.size(), false );
+        std::vector<size_t> q;
+        for( size_t i = 0; i < netTracks.size(); i++ )
+        {
+            PCB_TRACK* tr = netTracks[i];
+            if( touchesPad( tr->GetStart(), tr->GetLayer() ) || touchesPad( tr->GetEnd(), tr->GetLayer() ) )
+            {
+                vis[i] = true;
+                q.push_back( i );
+            }
+        }
+        for( size_t qi = 0; qi < q.size(); qi++ )
+        {
+            PCB_TRACK* cur = netTracks[q[qi]];
+            VECTOR2I pts[2] = { cur->GetStart(), cur->GetEnd() };
+            PCB_LAYER_ID curL = cur->GetLayer();
+            for( const VECTOR2I& ep : pts )
+            {
+                bool hasVia = false;
+                for( PCB_VIA* v : netVias )
+                    if( nearPt( ep, v->GetPosition() ) ) { hasVia = true; break; }
+                for( size_t j = 0; j < netTracks.size(); j++ )
+                {
+                    if( vis[j] ) continue;
+                    PCB_TRACK* cand = netTracks[j];
+                    if( !hasVia && cand->GetLayer() != curL ) continue;
+                    if( nearPt( ep, cand->GetStart() ) || nearPt( ep, cand->GetEnd() ) )
+                    {
+                        vis[j] = true;
+                        q.push_back( j );
+                    }
+                }
+            }
+        }
+        if( q.empty() )
+            return out;
+
+        // Find the dangling tip endpoint (degree 1 in this stub component, farthest from pad)
+        double bestDist = -1.0;
+        for( size_t idx : q )
+        {
+            PCB_TRACK* tr = netTracks[idx];
+            VECTOR2I pts[2] = { tr->GetStart(), tr->GetEnd() };
+            for( const VECTOR2I& ep : pts )
+            {
+                if( nearPt( ep, pad->GetPosition() ) )
+                    continue;
+                int deg = 0;
+                for( size_t j : q )
+                {
+                    if( j == idx ) continue;
+                    PCB_TRACK* o = netTracks[j];
+                    if( nearPt( ep, o->GetStart() ) || nearPt( ep, o->GetEnd() ) )
+                        deg++;
+                }
+                if( deg == 0 )
+                {
+                    double d = ( ep - pad->GetPosition() ).EuclideanNorm();
+                    if( d > bestDist )
+                    {
+                        PCB_VIA* tipVia = nullptr;
+                        for( PCB_VIA* v : netVias )
+                            if( nearPt( ep, v->GetPosition() ) ) { tipVia = v; break; }
+                        PNS::ITEM* viaItem = tipVia ? router.GetWorld()->FindItemByParent( tipVia ) : nullptr;
+                        PNS::ITEM* segItem = router.GetWorld()->FindItemByParent( tr );
+                        if( viaItem || segItem )
+                        {
+                            bestDist = d;
+                            out.item = viaItem ? viaItem : segItem;
+                            out.pos = ep;
+                            out.layer = tr->GetLayer();
+                            out.isFanTip = true;
+                            out.hasVia = ( tipVia != nullptr );
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    const DpEndpoint startEp = resolveDpEndpoint( pads[0] );
+    const DpEndpoint endEp = resolveDpEndpoint( pads[1] );
+    auto* a = startEp.item;
+    auto* b = endEp.item;
+    if( !a || !b )
+        return 4;
+
+    const auto from = startEp.pos, to = endEp.pos;
+    PCB_LAYER_ID defaultStart = startEp.layer;
+    PCB_LAYER_ID startLayer = defaultStart;
+    if( ( !startEp.isFanTip || startEp.hasVia ) && plan.contains( "startLayer" ) )
+    {
+        bool okL = false;
+        const std::string lName = plan.at( "startLayer" ).get<std::string>();
+        startLayer = parseCopperLayer( board, lName, okL );
+        if( !okL )
+        {
+            std::fprintf( stderr, "Invalid startLayer: %s\n", lName.c_str() );
+            return 4;
+        }
+    }
+    const int layer = iface.GetPNSLayerFromBoardLayer( startLayer );
+
+    PNS::SIZES_SETTINGS sizes( router.Sizes() );
+    iface.SetStartLayerFromPNS( layer );
+    if( !iface.ImportSizes( sizes, a, a->Net(), from ) )
+        return 4;
+    if( plan.contains( "width" ) )
+    {
+        int w = KiROUND( plan.at( "width" ).get<double>() * 1e6 );
+        sizes.SetDiffPairWidth( w );
+        sizes.SetTrackWidth( w );
+        sizes.SetTrackWidthIsExplicit( true );
+    }
+    if( plan.contains( "gap" ) )
+    {
+        int g = KiROUND( plan.at( "gap" ).get<double>() * 1e6 );
+        sizes.SetDiffPairGap( g );
+        sizes.SetDiffPairViaGap( g );
+        sizes.SetDiffPairViaGapSameAsTraceGap( true );
+    }
+    if( plan.contains( "viaGap" ) )
+    {
+        int vg = KiROUND( plan.at( "viaGap" ).get<double>() * 1e6 );
+        sizes.SetDiffPairViaGap( vg );
+        sizes.SetDiffPairViaGapSameAsTraceGap( false );
+    }
+    if( plan.contains( "viaDiameter" ) )
+        sizes.SetViaDiameter( KiROUND( plan.at( "viaDiameter" ).get<double>() * 1e6 ) );
+    if( plan.contains( "viaDrill" ) )
+        sizes.SetViaDrill( KiROUND( plan.at( "viaDrill" ).get<double>() * 1e6 ) );
+    router.UpdateSizes( sizes );
+
+    if( !router.StartRouting( from, a, layer ) )
+    {
+        emitPnsFailureJson( board, iface, router, "start", -1, from, layer, iface.allowedNets, shove,
+                            "No coupled launch at starting pad " + padKey( pads[0] ) );
+        std::fprintf( stderr, "No coupled launch at starting pad %s\n", padKey( pads[0] ).c_str() );
+        lockGuard.restore();
+        return 1;
+    }
+
+    int i = 0;
+    for( const auto& step : plan["steps"] )
+    {
+        const double x = step.at( "x" ), y = step.at( "y" );
+        if( !std::isfinite( x ) || !std::isfinite( y ) || std::abs( x ) > 1000 || std::abs( y ) > 1000 )
+            return 4;
+        const VECTOR2I point( KiROUND( x * 1e6 ), KiROUND( y * 1e6 ) );
+        const int here = router.GetCurrentLayer();
+        int next = here;
+        bool change = step.value( "via", false );
+        if( step.contains( "layer" ) )
+        {
+            bool okL = false;
+            const std::string lName = step.at( "layer" ).get<std::string>();
+            PCB_LAYER_ID targetL = parseCopperLayer( board, lName, okL );
+            if( !okL )
+            {
+                std::fprintf( stderr, "Invalid step layer: %s at step %d\n", lName.c_str(), i );
+                return 4;
+            }
+            next = iface.GetPNSLayerFromBoardLayer( targetL );
+            if( next != here )
+                change = true;
+        }
+        else if( change )
+        {
+            int back = iface.GetPNSLayerFromBoardLayer( B_Cu );
+            next = ( here == back ) ? iface.GetPNSLayerFromBoardLayer( F_Cu ) : back;
+        }
+
+        if( change )
+        {
+            sizes.ClearLayerPairs();
+            sizes.AddLayerPair( here, next );
+            sizes.SetViaType( VIATYPE::THROUGH );
+            router.UpdateSizes( sizes );
+            // First approach cleanly near the via site, then attempt paired via placement once at the first legal offset.
+            static const double offsets[][2] = {
+                {0,0}, {0.6,0}, {-0.6,0}, {0,0.6}, {0,-0.6},
+                {1.2,0}, {-1.2,0}, {0,1.2}, {0,-1.2},
+                {1.0,1.0}, {-1.0,-1.0}, {1.0,-1.0}, {-1.0,1.0},
+                {2.0,0}, {-2.0,0}, {0,2.0}, {0,-2.0},
+                {2.0,1.0}, {-2.0,-1.0}, {1.0,-2.0}, {-1.0,2.0}
+            };
+            bool switched = false;
+            if( !router.IsPlacingVia() )
+                router.ToggleViaPlacement();
+            for( const auto& off : offsets )
+            {
+                if( !router.IsPlacingVia() )
+                    router.ToggleViaPlacement();
+                VECTOR2I pt( KiROUND( ( x + off[0] ) * 1e6 ), KiROUND( ( y + off[1] ) * 1e6 ) );
+                if( router.Move( pt, nullptr ) )
+                {
+                    const int addedBefore = iface.addedCount;
+                    router.FixRoute( pt, nullptr, false, false );
+                    if( router.SwitchLayer( next ) )
+                    {
+                        switched = true;
+                        break;
+                    }
+                    // Only abort if FixRoute actually committed tracks without placing vias
+                    if( iface.addedCount > addedBefore )
+                        break;
+                }
+            }
+            if( router.IsPlacingVia() )
+                router.ToggleViaPlacement();
+            if( !switched )
+            {
+                emitPnsFailureJson( board, iface, router, "switch_layer", i, point, here, iface.allowedNets, shove,
+                                    "No legal paired layer change" );
+                std::fprintf( stderr, "No legal paired layer change at waypoint %d (%.2f,%.2f)\n", i, x, y );
+                lockGuard.restore();
+                return 1;
+            }
+        }
+        else
+        {
+            static const double nudges[][2] = { {0,0}, {0.5,0}, {-0.5,0}, {0,0.5}, {0,-0.5}, {1.0,1.0}, {-1.0,-1.0} };
+            bool moved = false;
+            for( const auto& off : nudges )
+            {
+                VECTOR2I pt( KiROUND( ( x + off[0] ) * 1e6 ), KiROUND( ( y + off[1] ) * 1e6 ) );
+                if( router.Move( pt, nullptr ) )
+                {
+                    router.FixRoute( pt, nullptr, false, false );
+                    moved = true;
+                    break;
+                }
+            }
+            if( !moved )
+                std::fprintf( stderr, "Skipped blocked intermediate waypoint %d (%.2f,%.2f)\n", i, x, y );
+        }
+        i++;
+    }
+
+    // Automatic end-layer paired via transition: when start and target endpoints live on different copper
+    // layers (e.g. B.Cu BGA inner-row fanout exit -> F.Cu SMD connector) and no explicit via waypoint
+    // already switched layers, place a paired via ~2.5-5 mm in front of the target before snapping!
+    const int targetPnsLayer = iface.GetPNSLayerFromBoardLayer( endEp.layer );
+    if( !endEp.hasVia && router.GetCurrentLayer() != targetPnsLayer )
+    {
+        const int curL = router.GetCurrentLayer();
+        sizes.ClearLayerPairs();
+        sizes.AddLayerPair( curL, targetPnsLayer );
+        sizes.SetViaType( VIATYPE::THROUGH );
+        router.UpdateSizes( sizes );
+
+        const DpEndpoint mateEndPre = mateEndPad ? resolveDpEndpoint( mateEndPad ) : DpEndpoint{};
+        const VECTOR2I targetMid = mateEndPad ? ( ( to + mateEndPre.pos ) / 2 ) : to;
+        const VECTOR2I delta = from - targetMid;
+        const double dlen = std::hypot( (double) delta.x, (double) delta.y );
+        const double ux = dlen > 1.0 ? ( (double) delta.x / dlen ) : 0.0;
+        const double uy = dlen > 1.0 ? ( (double) delta.y / dlen ) : 1.0;
+        const double px = -uy, py = ux;
+
+        static const double standoffsMm[] = { 3.0, 4.5, 2.0, 6.0, 8.0 };
+        static const double lateralsMm[] = { 0.0, 1.0, -1.0, 2.0, -2.0 };
+        bool switched = false;
+        for( double sMm : standoffsMm )
+        {
+            if( switched ) break;
+            for( double lMm : lateralsMm )
+            {
+                VECTOR2I pt(
+                    targetMid.x + KiROUND( ( ux * sMm + px * lMm ) * 1e6 ),
+                    targetMid.y + KiROUND( ( uy * sMm + py * lMm ) * 1e6 ) );
+                if( !router.IsPlacingVia() )
+                    router.ToggleViaPlacement();
+                if( router.Move( pt, nullptr ) )
+                {
+                    const int addedBefore = iface.addedCount;
+                    router.FixRoute( pt, nullptr, false, false );
+                    if( router.SwitchLayer( targetPnsLayer ) )
+                    {
+                        switched = true;
+                        break;
+                    }
+                    if( iface.addedCount > addedBefore )
+                        break;
+                }
+            }
+        }
+        if( router.IsPlacingVia() )
+            router.ToggleViaPlacement();
+    }
+
+    // Target arrival helper: tries BOTH postures (normal + FlipPosture), direct snap on `b` and mate pad `bMate`,
+    // and pre-approaching target pair midpoint + perpendicular lead-in points!
+    auto trySnap = [&]( const VECTOR2I& targetPt, PNS::ITEM* targetItem ) -> bool {
+        if( router.Move( targetPt, targetItem ) && router.FixRoute( targetPt, targetItem, false, false ) )
+            return true;
+        router.FlipPosture();
+        if( router.Move( targetPt, targetItem ) && router.FixRoute( targetPt, targetItem, false, false ) )
+            return true;
+        router.FlipPosture();
+        return false;
+    };
+
+    bool finished = trySnap( to, b );
+
+    if( !finished && mateEndPad )
+    {
+        const DpEndpoint mateEndEp = resolveDpEndpoint( mateEndPad );
+        auto* bMate = mateEndEp.item;
+        const VECTOR2I toMate = mateEndEp.pos;
+        if( bMate )
+            finished = trySnap( toMate, bMate );
+        if( !finished )
+        {
+            VECTOR2I mid = ( to + toMate ) / 2;
+            VECTOR2I axis = toMate - to;
+            double alen = std::hypot( (double) axis.x, (double) axis.y );
+            VECTOR2I perp( alen > 1.0 ? KiROUND( -axis.y / alen * 2.0e6 ) : 0,
+                           alen > 1.0 ? KiROUND( axis.x / alen * 2.0e6 ) : KiROUND( 2.0e6 ) );
+            for( const VECTOR2I& lead : { mid + perp, mid - perp, mid } )
+            {
+                if( router.Move( lead, nullptr ) )
+                {
+                    router.FixRoute( lead, nullptr, false, false );
+                    if( trySnap( to, b ) || ( bMate && trySnap( toMate, bMate ) ) )
+                    {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    router.CommitRouting();
+    lockGuard.restore();
+
+    if( iface.refused || iface.addedCount == 0 )
+    {
+        std::fprintf( stderr, "PNS refused=%d added=%d updated=%d removed=%d\n",
+                      (int) iface.refused, iface.addedCount, iface.updatedCount, iface.removedCount );
+        return 1;
+    }
+
+    board->BuildConnectivity();
+    auto connectivity = board->GetConnectivity();
+    const std::pair<PAD*, PAD*> checks[2] = { { pads[0], pads[1] }, { mateStartPad, mateEndPad } };
+    for( const auto& pr : checks )
+    {
+        const auto connected = connectivity->GetConnectedItems( pr.first );
+        if( std::find( connected.begin(), connected.end(), pr.second ) == connected.end() )
+        {
+            std::fprintf( stderr, "PNS committed %d items (upd=%d rem=%d) without connecting %s to %s (layer=%d)\n",
+                          iface.addedCount, iface.updatedCount, iface.removedCount,
+                          padKey( pr.first ).c_str(), padKey( pr.second ).c_str(),
+                          router.GetCurrentLayer() );
+            return 3;
+        }
+    }
+
+    std::fprintf( stderr, "OK added=%d updated=%d removed=%d collateral=%d\n",
+                  iface.addedCount, iface.updatedCount, iface.removedCount, iface.collateralCount );
+    PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
+    return 0;
+}
+
+static int headlessSingleRoute( BOARD* board, const char* netName, const char* output, const char* configFile )
+{
+    nlohmann::json plan;
+    {
+        std::ifstream input( configFile );
+        input >> plan;
+    }
+    const auto padKey = []( const PAD* pad ) {
+        return ( pad->GetParentFootprint()->GetReference() + "." + pad->GetNumber() ).ToStdString( wxConvUTF8 );
+    };
+
+    const wxString targetNetWx = wxString::FromUTF8( netName );
+    NETINFO_ITEM* netInfo = board->FindNet( targetNetWx );
+    if( !netInfo )
+    {
+        std::fprintf( stderr, "Single route unknown net %s\n", netName );
+        return 4;
+    }
+    const int netCode = netInfo->GetNetCode();
+
+    const bool hasStartAt = plan.contains( "startAt" ) && plan["startAt"].is_array() && plan["startAt"].size() >= 3;
+    const bool hasEndAt = plan.contains( "endAt" ) && plan["endAt"].is_array() && plan["endAt"].size() >= 3;
+    const std::string sKey = plan.value( "startPad", std::string() );
+    const std::string eKey = plan.value( "endPad", std::string() );
+
+    PAD *startPad = nullptr, *endPad = nullptr;
+    for( FOOTPRINT* fp : board->Footprints() )
+        for( PAD* pad : fp->Pads() )
+        {
+            if( pad->GetNetCode() != netCode )
+                continue;
+            const std::string k = padKey( pad );
+            if( !sKey.empty() && k == sKey ) startPad = pad;
+            if( !eKey.empty() && k == eKey ) endPad = pad;
+        }
+    if( ( !hasStartAt && !startPad ) || ( !hasEndAt && !endPad ) )
+    {
+        std::fprintf( stderr, "Single route missing endpoint (startPad=%s endPad=%s)\n", sKey.c_str(), eKey.c_str() );
+        return 4;
+    }
+
+    const bool shove = plan.value( "shove", true );
+    const bool followFanout = plan.value( "followFanout", true );
+    std::unordered_set<std::string> lockedNets;
+    if( plan.contains( "lockedNets" ) && plan["lockedNets"].is_array() )
+        for( const auto& ln : plan["lockedNets"] )
+            lockedNets.insert( ln.get<std::string>() );
+
+    HEADLESS_PNS_IFACE iface;
+    iface.targetBoard = board;
+    iface.allowedNets = { netCode };
+    iface.allowShove = shove;
+
+    LockGuard lockGuard;
+    lockGuard.lockOthers( board, iface.allowedNets, lockedNets, !shove );
+
+    PNS::ROUTING_SETTINGS settings( nullptr, "" );
+    settings.SetMode( shove ? PNS::RM_Shove : PNS::RM_Walkaround );
+    settings.SetFixAllSegments( true );
+    settings.SetAllowDRCViolations( false );
+    settings.SetOptimizerEffort( PNS::OE_MEDIUM );
+
+    PNS::ROUTER router;
+    iface.SetBoard( board );
+    router.SetInterface( &iface );
+    router.LoadSettings( &settings );
+    router.SetMode( PNS::PNS_MODE_ROUTE_SINGLE );
+    router.SyncWorld();
+
+    struct SingleEndpoint
+    {
+        PNS::ITEM* item = nullptr;
+        BOARD_CONNECTED_ITEM* boardItem = nullptr;
+        VECTOR2I pos{};
+        PCB_LAYER_ID layer = UNDEFINED_LAYER;
+        bool isFanTip = false;
+        std::string label;
+    };
+
+    auto resolveCoordEndpoint = [&]( const nlohmann::json& arr, const char* which ) -> SingleEndpoint {
+        SingleEndpoint ep;
+        const double xMm = arr.at( 0 ).get<double>();
+        const double yMm = arr.at( 1 ).get<double>();
+        const std::string lName = arr.at( 2 ).get<std::string>();
+        bool okL = false;
+        PCB_LAYER_ID bl = parseCopperLayer( board, lName, okL );
+        if( !okL )
+        {
+            std::fprintf( stderr, "Invalid %s layer: %s\n", which, lName.c_str() );
+            return ep;
+        }
+        const VECTOR2I pt( KiROUND( xMm * 1e6 ), KiROUND( yMm * 1e6 ) );
+        double bestDist = 200000.0; // 0.20 mm snap tolerance to existing same-net copper
+        BOARD_CONNECTED_ITEM* bestBoardItem = nullptr;
+        VECTOR2I bestPos = pt;
+
+        for( PCB_TRACK* tr : board->Tracks() )
+        {
+            if( tr->GetNetCode() != netCode ) continue;
+            if( tr->Type() == PCB_VIA_T )
+            {
+                double d = ( tr->GetPosition() - pt ).EuclideanNorm();
+                if( d < bestDist )
+                {
+                    bestDist = d;
+                    bestBoardItem = tr;
+                    bestPos = tr->GetPosition();
+                }
+            }
+            else if( tr->Type() == PCB_TRACE_T && tr->GetLayer() == bl )
+            {
+                double d0 = ( tr->GetStart() - pt ).EuclideanNorm();
+                if( d0 < bestDist )
+                {
+                    bestDist = d0;
+                    bestBoardItem = tr;
+                    bestPos = tr->GetStart();
+                }
+                double d1 = ( tr->GetEnd() - pt ).EuclideanNorm();
+                if( d1 < bestDist )
+                {
+                    bestDist = d1;
+                    bestBoardItem = tr;
+                    bestPos = tr->GetEnd();
+                }
+                SEG seg( tr->GetStart(), tr->GetEnd() );
+                VECTOR2I np = seg.NearestPoint( pt );
+                double dn = ( np - pt ).EuclideanNorm();
+                if( dn < bestDist )
+                {
+                    bestDist = dn;
+                    bestBoardItem = tr;
+                    bestPos = np;
+                }
+            }
+        }
+        for( FOOTPRINT* fp : board->Footprints() )
+        {
+            for( PAD* pad : fp->Pads() )
+            {
+                if( pad->GetNetCode() != netCode || !pad->IsOnLayer( bl ) ) continue;
+                double d = ( pad->GetPosition() - pt ).EuclideanNorm();
+                if( d < bestDist )
+                {
+                    bestDist = d;
+                    bestBoardItem = pad;
+                    bestPos = pad->GetPosition();
+                }
+            }
+        }
+        if( bestBoardItem )
+        {
+            ep.item = router.GetWorld()->FindItemByParent( bestBoardItem );
+            ep.boardItem = bestBoardItem;
+            ep.pos = bestPos;
+            ep.layer = bl;
+            ep.isFanTip = true;
+            char buf[96];
+            std::snprintf( buf, sizeof( buf ), "%.3f,%.3f,%s", xMm, yMm, lName.c_str() );
+            ep.label = buf;
+        }
+        return ep;
+    };
+
+    auto resolvePadEndpoint = [&]( PAD* pad ) -> SingleEndpoint {
+        SingleEndpoint out;
+        out.item = router.GetWorld()->FindItemByParent( pad );
+        out.boardItem = pad;
+        out.pos = pad->GetPosition();
+        out.layer = pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu;
+        out.label = padKey( pad );
+        if( !followFanout ) return out;
+
+        std::vector<PCB_TRACK*> netTracks;
+        std::vector<PCB_VIA*> netVias;
+        for( PCB_TRACK* tr : board->Tracks() )
+        {
+            if( tr->GetNetCode() != netCode ) continue;
+            if( tr->Type() == PCB_VIA_T ) netVias.push_back( static_cast<PCB_VIA*>( tr ) );
+            else if( tr->Type() == PCB_TRACE_T ) netTracks.push_back( tr );
+        }
+        if( netTracks.empty() ) return out;
+
+        constexpr double tolNm = 15000.0;
+        auto nearPt = [&]( const VECTOR2I& p1, const VECTOR2I& p2 ) {
+            return ( p1 - p2 ).EuclideanNorm() <= tolNm;
+        };
+        bool padHasVia = false;
+        for( PCB_VIA* v : netVias )
+            if( nearPt( v->GetPosition(), pad->GetPosition() ) ) { padHasVia = true; break; }
+        auto touchesPad = [&]( const VECTOR2I& pt, PCB_LAYER_ID lay ) -> bool {
+            return ( padHasVia || pad->IsOnLayer( lay ) ) && nearPt( pt, pad->GetPosition() );
+        };
+
+        std::vector<bool> vis( netTracks.size(), false );
+        std::vector<size_t> q;
+        for( size_t i = 0; i < netTracks.size(); i++ )
+        {
+            PCB_TRACK* tr = netTracks[i];
+            if( touchesPad( tr->GetStart(), tr->GetLayer() ) || touchesPad( tr->GetEnd(), tr->GetLayer() ) )
+            {
+                vis[i] = true;
+                q.push_back( i );
+            }
+        }
+        for( size_t qi = 0; qi < q.size(); qi++ )
+        {
+            PCB_TRACK* cur = netTracks[q[qi]];
+            VECTOR2I pts[2] = { cur->GetStart(), cur->GetEnd() };
+            PCB_LAYER_ID curL = cur->GetLayer();
+            for( const VECTOR2I& ep : pts )
+            {
+                bool hasVia = false;
+                for( PCB_VIA* v : netVias )
+                    if( nearPt( ep, v->GetPosition() ) ) { hasVia = true; break; }
+                for( size_t j = 0; j < netTracks.size(); j++ )
+                {
+                    if( vis[j] ) continue;
+                    PCB_TRACK* cand = netTracks[j];
+                    if( !hasVia && cand->GetLayer() != curL ) continue;
+                    if( nearPt( ep, cand->GetStart() ) || nearPt( ep, cand->GetEnd() ) )
+                    {
+                        vis[j] = true;
+                        q.push_back( j );
+                    }
+                }
+            }
+        }
+        if( q.empty() ) return out;
+
+        // Only follow pure fanout stubs (do not hijack already-multi-pad routed chains)
+        bool touchesOtherPad = false;
+        for( FOOTPRINT* fp : board->Footprints() )
+        {
+            for( PAD* other : fp->Pads() )
+            {
+                if( other == pad || other->GetNetCode() != netCode ) continue;
+                for( size_t idx : q )
+                {
+                    PCB_TRACK* tr = netTracks[idx];
+                    if( ( other->IsOnLayer( tr->GetLayer() ) || padHasVia )
+                        && ( nearPt( tr->GetStart(), other->GetPosition() )
+                             || nearPt( tr->GetEnd(), other->GetPosition() ) ) )
+                    {
+                        touchesOtherPad = true;
+                        break;
+                    }
+                }
+                if( touchesOtherPad ) break;
+            }
+            if( touchesOtherPad ) break;
+        }
+        if( touchesOtherPad ) return out;
+
+        double bestDist = -1.0;
+        for( size_t idx : q )
+        {
+            PCB_TRACK* tr = netTracks[idx];
+            VECTOR2I pts[2] = { tr->GetStart(), tr->GetEnd() };
+            for( const VECTOR2I& ep : pts )
+            {
+                if( nearPt( ep, pad->GetPosition() ) ) continue;
+                int deg = 0;
+                for( size_t j : q )
+                {
+                    if( j == idx ) continue;
+                    PCB_TRACK* o = netTracks[j];
+                    if( nearPt( ep, o->GetStart() ) || nearPt( ep, o->GetEnd() ) ) deg++;
+                }
+                if( deg == 0 )
+                {
+                    double d = ( ep - pad->GetPosition() ).EuclideanNorm();
+                    if( d > bestDist )
+                    {
+                        if( PNS::ITEM* segItem = router.GetWorld()->FindItemByParent( tr ) )
+                        {
+                            bestDist = d;
+                            out.item = segItem;
+                            // Keep `out.boardItem = pad` (immutable PAD*) — NEVER point at the mutable
+                            // fanout PCB_TRACK* `tr`, which KiCad PNS collinear-merge deletes when a new
+                            // track arrives collinearly!
+                            out.boardItem = pad;
+                            out.pos = ep;
+                            out.layer = tr->GetLayer();
+                            out.isFanTip = true;
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    const SingleEndpoint startEp = hasStartAt ? resolveCoordEndpoint( plan["startAt"], "startAt" )
+                                              : resolvePadEndpoint( startPad );
+    const SingleEndpoint endEp = hasEndAt ? resolveCoordEndpoint( plan["endAt"], "endAt" )
+                                          : resolvePadEndpoint( endPad );
+    if( !startEp.item || !endEp.item || !startEp.boardItem || !endEp.boardItem )
+    {
+        std::fprintf( stderr, "Single route could not resolve PNS items for endpoints\n" );
+        lockGuard.restore();
+        return 4;
+    }
+
+    PCB_LAYER_ID startLayer = startEp.layer;
+    if( !hasStartAt && !startEp.isFanTip && plan.contains( "startLayer" ) )
+    {
+        bool okL = false;
+        const std::string lName = plan.at( "startLayer" ).get<std::string>();
+        startLayer = parseCopperLayer( board, lName, okL );
+        if( !okL )
+        {
+            std::fprintf( stderr, "Invalid startLayer: %s\n", lName.c_str() );
+            lockGuard.restore();
+            return 4;
+        }
+    }
+    const int layer = iface.GetPNSLayerFromBoardLayer( startLayer );
+    PNS::SIZES_SETTINGS sizes( router.Sizes() );
+    iface.SetStartLayerFromPNS( layer );
+    if( !iface.ImportSizes( sizes, startEp.item, startEp.item->Net(), startEp.pos ) )
+    {
+        lockGuard.restore();
+        return 4;
+    }
+    if( plan.contains( "width" ) )
+    {
+        sizes.SetTrackWidth( KiROUND( plan.at( "width" ).get<double>() * 1e6 ) );
+        sizes.SetTrackWidthIsExplicit( true );
+    }
+    if( plan.contains( "viaDiameter" ) )
+        sizes.SetViaDiameter( KiROUND( plan.at( "viaDiameter" ).get<double>() * 1e6 ) );
+    if( plan.contains( "viaDrill" ) )
+        sizes.SetViaDrill( KiROUND( plan.at( "viaDrill" ).get<double>() * 1e6 ) );
+    router.UpdateSizes( sizes );
+
+    if( !router.StartRouting( startEp.pos, startEp.item, layer ) )
+    {
+        emitPnsFailureJson( board, iface, router, "start", -1, startEp.pos, layer, iface.allowedNets, shove,
+                            "Single start failed at " + startEp.label );
+        std::fprintf( stderr, "Single start failed at %s\n", startEp.label.c_str() );
+        lockGuard.restore();
+        return 1;
+    }
+
+    const bool allowViaNudge = plan.value( "viaNudge", true );
+    std::vector<VECTOR2I> placedVias;
+    int i = 0;
+    for( const auto& step : plan.value( "steps", nlohmann::json::array() ) )
+    {
+        const double x = step.at( "x" ), y = step.at( "y" );
+        const VECTOR2I pt( KiROUND( x * 1e6 ), KiROUND( y * 1e6 ) );
+        const int here = router.GetCurrentLayer();
+        int next = here;
+        bool change = step.value( "via", false );
+        if( step.contains( "layer" ) )
+        {
+            bool okL = false;
+            const std::string lName = step.at( "layer" ).get<std::string>();
+            PCB_LAYER_ID targetL = parseCopperLayer( board, lName, okL );
+            if( !okL )
+            {
+                std::fprintf( stderr, "Invalid step layer: %s at step %d\n", lName.c_str(), i );
+                lockGuard.restore();
+                return 4;
+            }
+            next = iface.GetPNSLayerFromBoardLayer( targetL );
+            if( next != here ) change = true;
+        }
+        else if( change )
+        {
+            int back = iface.GetPNSLayerFromBoardLayer( B_Cu );
+            next = ( here == back ) ? iface.GetPNSLayerFromBoardLayer( F_Cu ) : back;
+        }
+        if( change )
+        {
+            sizes.ClearLayerPairs();
+            sizes.AddLayerPair( here, next );
+            sizes.SetViaType( VIATYPE::THROUGH );
+            router.UpdateSizes( sizes );
+            static const double nudgeOffsets[][2] = {
+                {0,0}, {0.25,0}, {-0.25,0}, {0,0.25}, {0,-0.25},
+                {0.4,0}, {-0.4,0}, {0,0.4}, {0,-0.4}
+            };
+            const size_t nOff = allowViaNudge ? ( sizeof( nudgeOffsets ) / sizeof( nudgeOffsets[0] ) ) : 1;
+            bool switched = false;
+            for( size_t oi = 0; oi < nOff; oi++ )
+            {
+                if( !router.IsPlacingVia() )
+                    router.ToggleViaPlacement();
+                VECTOR2I cand( KiROUND( ( x + nudgeOffsets[oi][0] ) * 1e6 ),
+                               KiROUND( ( y + nudgeOffsets[oi][1] ) * 1e6 ) );
+                if( !router.Move( cand, nullptr ) )
+                    continue;
+                // Check whether KiCad's LINE_PLACER actually placed a valid via BEFORE calling FixRoute,
+                // avoiding chained dogleg commits when a via cannot legally fit at `cand`!
+                auto* lp = dynamic_cast<PNS::LINE_PLACER*>( router.Placer() );
+                if( lp && !lp->Trace().EndsWithVia() )
+                    continue;
+                const VECTOR2I viaPos = ( lp && lp->Trace().EndsWithVia() ) ? lp->Trace().Via().Pos() : cand;
+                router.FixRoute( cand, nullptr, false, false );
+                if( router.SwitchLayer( next ) )
+                {
+                    placedVias.push_back( viaPos );
+                    switched = true;
+                    break;
+                }
+                // Roll back the unswitched fixed segment cleanly before trying the next offset
+                router.UndoLastSegment();
+            }
+            if( router.IsPlacingVia() )
+                router.ToggleViaPlacement();
+            if( !switched )
+            {
+                emitPnsFailureJson( board, iface, router, "switch_layer", i, pt, here, iface.allowedNets, shove,
+                                    "Single switch layer failed" );
+                std::fprintf( stderr, "Single switch layer failed at step %d\n", i );
+                lockGuard.restore();
+                return 1;
+            }
+        }
+        else
+        {
+            if( !router.Move( pt, nullptr ) )
+            {
+                emitPnsFailureJson( board, iface, router, "step", i, pt, here, iface.allowedNets, shove,
+                                    "Single move failed" );
+                std::fprintf( stderr, "Single move failed at step %d\n", i );
+                lockGuard.restore();
+                return 1;
+            }
+            router.FixRoute( pt, nullptr, false, false );
+        }
+        i++;
+    }
+
+    const int finalLayer = ( router.GetCurrentLayer() >= 0 ) ? router.GetCurrentLayer() : endEp.layer;
+    // Try both KiCad native 45-degree postures (default + FlipPosture, matching KiCad's '/' key) before failing arrival!
+    auto tryArrive = [&]() -> bool {
+        if( router.Move( endEp.pos, endEp.item ) )
+        {
+            const bool reached = !router.Placer()
+                                 || ( router.Placer()->CurrentEnd() - endEp.pos ).EuclideanNorm() <= 50000.0;
+            if( reached && router.FixRoute( endEp.pos, endEp.item, true, false ) )
+                return true;
+        }
+        router.FlipPosture();
+        if( router.Move( endEp.pos, endEp.item ) )
+        {
+            const bool reached = !router.Placer()
+                                 || ( router.Placer()->CurrentEnd() - endEp.pos ).EuclideanNorm() <= 50000.0;
+            if( reached && router.FixRoute( endEp.pos, endEp.item, true, false ) )
+                return true;
+        }
+        router.FlipPosture();
+        // Final fallback to KiCad's normal FixRoute behavior if head already snapped onto endEp.item
+        return router.Move( endEp.pos, endEp.item ) && router.FixRoute( endEp.pos, endEp.item, true, false );
+    };
+    if( !tryArrive() )
+    {
+        emitPnsFailureJson( board, iface, router, "arrive", i, endEp.pos, finalLayer,
+                            iface.allowedNets, shove, "Single arrival failed at " + endEp.label );
+        std::fprintf( stderr, "Single arrival failed at %s\n", endEp.label.c_str() );
+        lockGuard.restore();
+        return 1;
+    }
+    router.CommitRouting();
+    lockGuard.restore();
+
+    if( iface.refused )
+    {
+        emitPnsFailureJson( board, iface, router, "refused", i, endEp.pos, finalLayer,
+                            iface.allowedNets, shove, "Mutation refused by lock policy" );
+        return 1;
+    }
+
+    board->BuildConnectivity();
+    // Re-resolve live BOARD_CONNECTED_ITEM* for coordinate endpoints (in case PNS collinear-merge
+    // replaced the original PCB_TRACK* segment with a merged segment!). Pads are immutable.
+    auto findLiveAnchor = [&]( const SingleEndpoint& ep, bool isCoord ) -> BOARD_CONNECTED_ITEM* {
+        if( !isCoord ) return ep.boardItem;
+        constexpr double tolNm = 30000.0;
+        for( FOOTPRINT* fp : board->Footprints() )
+            for( PAD* p : fp->Pads() )
+                if( p->GetNetCode() == netCode && p->IsOnLayer( ep.layer )
+                    && ( p->GetPosition() - ep.pos ).EuclideanNorm() <= tolNm )
+                    return p;
+        for( PCB_TRACK* tr : board->Tracks() )
+        {
+            if( tr->GetNetCode() != netCode ) continue;
+            if( tr->Type() == PCB_VIA_T )
+            {
+                if( ( tr->GetPosition() - ep.pos ).EuclideanNorm() <= tolNm ) return tr;
+            }
+            else if( tr->Type() == PCB_TRACE_T && tr->GetLayer() == ep.layer )
+            {
+                SEG s( tr->GetStart(), tr->GetEnd() );
+                if( s.Distance( ep.pos ) <= tolNm ) return tr;
+            }
+        }
+        return nullptr;
+    };
+    BOARD_CONNECTED_ITEM* liveStart = findLiveAnchor( startEp, hasStartAt );
+    BOARD_CONNECTED_ITEM* liveEnd = findLiveAnchor( endEp, hasEndAt );
+    const auto connected = liveStart ? board->GetConnectivity()->GetConnectedItems( liveStart )
+                                     : std::vector<BOARD_CONNECTED_ITEM*>{};
+    if( !liveStart || !liveEnd || std::find( connected.begin(), connected.end(), liveEnd ) == connected.end() )
+    {
+        emitPnsFailureJson( board, iface, router, "connect", i, endEp.pos, finalLayer,
+                            iface.allowedNets, shove,
+                            "Single route did not connect " + startEp.label + " to " + endEp.label );
+        std::fprintf( stderr, "Single route did not connect %s to %s\n", startEp.label.c_str(), endEp.label.c_str() );
+        return 3;
+    }
+
+    std::string viaInfo;
+    if( !placedVias.empty() )
+    {
+        viaInfo = " vias=[";
+        for( size_t vi = 0; vi < placedVias.size(); vi++ )
+        {
+            char buf[48];
+            std::snprintf( buf, sizeof( buf ), "%s%.3f,%.3f", vi ? ";" : "",
+                           (double) placedVias[vi].x / 1e6, (double) placedVias[vi].y / 1e6 );
+            viaInfo += buf;
+        }
+        viaInfo += "]";
+    }
+    std::fprintf( stderr, "OK added=%d updated=%d removed=%d collateral=%d%s\n",
+                  iface.addedCount, iface.updatedCount, iface.removedCount, iface.collateralCount,
+                  viaInfo.c_str() );
+    PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
+    return 0;
+}
+
+static int headlessDragItem( BOARD* board, const char* netName, const char* output, const char* configFile )
+{
+    nlohmann::json plan;
+    {
+        std::ifstream input( configFile );
+        input >> plan;
+    }
+    const wxString targetNetWx = wxString::FromUTF8( netName );
+    NETINFO_ITEM* netInfo = board->FindNet( targetNetWx );
+    if( !netInfo )
+    {
+        std::fprintf( stderr, "Drag unknown net %s\n", netName );
+        return 4;
+    }
+    const int netCode = netInfo->GetNetCode();
+
+    const double atX = plan.at( "at" ).at( 0 ).get<double>();
+    const double atY = plan.at( "at" ).at( 1 ).get<double>();
+    const double toX = plan.at( "to" ).at( 0 ).get<double>();
+    const double toY = plan.at( "to" ).at( 1 ).get<double>();
+    const std::string layerName = plan.at( "layer" ).get<std::string>();
+    bool okL = false;
+    const PCB_LAYER_ID bl = parseCopperLayer( board, layerName, okL );
+    if( !okL )
+    {
+        std::fprintf( stderr, "Drag invalid layer %s\n", layerName.c_str() );
+        return 4;
+    }
+    const bool shove = plan.value( "shove", true );
+    const std::string kindWant = plan.value( "kind", std::string( "any" ) ); // "track" | "via" | "any"
+
+    std::unordered_set<std::string> lockedNets;
+    if( plan.contains( "lockedNets" ) && plan["lockedNets"].is_array() )
+        for( const auto& ln : plan["lockedNets"] )
+            lockedNets.insert( ln.get<std::string>() );
+
+    const VECTOR2I startPt( KiROUND( atX * 1e6 ), KiROUND( atY * 1e6 ) );
+    const VECTOR2I targetPt( KiROUND( toX * 1e6 ), KiROUND( toY * 1e6 ) );
+
+    // Locate the nearest track segment or via on this net & layer within 0.40 mm of startPt
+    BOARD_CONNECTED_ITEM* picked = nullptr;
+    VECTOR2I grabPt = startPt;
+    double bestDist = 400000.0; // 0.40 mm
+    bool pickedIsVia = false;
+    for( PCB_TRACK* tr : board->Tracks() )
+    {
+        if( tr->GetNetCode() != netCode || tr->IsLocked() ) continue;
+        if( tr->Type() == PCB_VIA_T && ( kindWant == "any" || kindWant == "via" ) )
+        {
+            double d = ( tr->GetPosition() - startPt ).EuclideanNorm();
+            if( d < bestDist )
+            {
+                bestDist = d;
+                picked = tr;
+                grabPt = tr->GetPosition();
+                pickedIsVia = true;
+            }
+        }
+        else if( tr->Type() == PCB_TRACE_T && tr->GetLayer() == bl && ( kindWant == "any" || kindWant == "track" ) )
+        {
+            SEG seg( tr->GetStart(), tr->GetEnd() );
+            VECTOR2I np = seg.NearestPoint( startPt );
+            double d = ( np - startPt ).EuclideanNorm();
+            if( d < bestDist )
+            {
+                bestDist = d;
+                picked = tr;
+                grabPt = np;
+                pickedIsVia = false;
+            }
+        }
+    }
+    if( !picked )
+    {
+        std::fprintf( stderr, "Drag no movable %s on %s/%s near (%.3f,%.3f)\n",
+                      kindWant.c_str(), netName, layerName.c_str(), atX, atY );
+        return 4;
+    }
+
+    HEADLESS_PNS_IFACE iface;
+    iface.targetBoard = board;
+    iface.allowedNets = { netCode };
+    iface.allowShove = shove;
+
+    LockGuard lockGuard;
+    lockGuard.lockOthers( board, iface.allowedNets, lockedNets, !shove );
+
+    PNS::ROUTING_SETTINGS settings( nullptr, "" );
+    settings.SetMode( shove ? PNS::RM_Shove : PNS::RM_Walkaround );
+    settings.SetAllowDRCViolations( false );
+    settings.SetOptimizerEffort( PNS::OE_MEDIUM );
+    settings.SetFreeAngleMode( false );
+
+    PNS::ROUTER router;
+    iface.SetBoard( board );
+    router.SetInterface( &iface );
+    router.LoadSettings( &settings );
+    router.SetMode( PNS::PNS_MODE_ROUTE_SINGLE );
+    router.SyncWorld();
+
+    PNS::ITEM* pnsItem = router.GetWorld()->FindItemByParent( picked );
+    if( !pnsItem )
+    {
+        std::fprintf( stderr, "Drag could not map picked item into PNS world\n" );
+        lockGuard.restore();
+        return 4;
+    }
+
+    const int pnsLayer = iface.GetPNSLayerFromBoardLayer( bl );
+    const int dragMode = pickedIsVia ? PNS::DM_VIA : PNS::DM_SEGMENT;
+    if( !router.StartDragging( grabPt, pnsItem, dragMode ) )
+    {
+        emitPnsFailureJson( board, iface, router, "drag_start", -1, grabPt, pnsLayer, iface.allowedNets, shove,
+                            "StartDragging refused" );
+        lockGuard.restore();
+        return 1;
+    }
+
+    // Step incrementally (~0.4 mm per step) so KiCad's shover pushes adjacent traces smoothly
+    const VECTOR2I delta = targetPt - grabPt;
+    const double totalDist = delta.EuclideanNorm();
+    const int nSteps = std::max( 1, std::min( 30, (int) std::ceil( totalDist / 400000.0 ) ) );
+    bool reachedAll = true;
+    int failedStep = -1;
+    VECTOR2I lastFailedPt = targetPt;
+    for( int s = 1; s <= nSteps; ++s )
+    {
+        const double t = (double) s / (double) nSteps;
+        VECTOR2I cur( grabPt.x + KiROUND( delta.x * t ), grabPt.y + KiROUND( delta.y * t ) );
+        if( !router.Move( cur, nullptr ) )
+        {
+            reachedAll = false;
+            failedStep = s;
+            lastFailedPt = cur;
+            break;
+        }
+    }
+
+    if( !reachedAll )
+    {
+        emitPnsFailureJson( board, iface, router, "drag_move", failedStep, lastFailedPt, pnsLayer,
+                            iface.allowedNets, shove, "Drag blocked before reaching target" );
+        router.StopRouting();
+        lockGuard.restore();
+        return 1;
+    }
+
+    if( !router.FixRoute( targetPt, nullptr, false, false ) )
+    {
+        emitPnsFailureJson( board, iface, router, "drag_fix", nSteps, targetPt, pnsLayer,
+                            iface.allowedNets, shove, "Drag FixRoute failed" );
+        router.StopRouting();
+        lockGuard.restore();
+        return 1;
+    }
+
+    router.CommitRouting();
+    lockGuard.restore();
+
+    if( iface.refused || ( iface.addedCount + iface.updatedCount + iface.removedCount ) == 0 )
+    {
+        emitPnsFailureJson( board, iface, router, iface.refused ? "refused" : "drag_noop", nSteps, targetPt,
+                            pnsLayer, iface.allowedNets, shove,
+                            iface.refused ? "Drag refused by lock policy" : "Drag produced no geometry change" );
+        return 1;
+    }
+
+    std::fprintf( stderr, "DRAG_OK added=%d updated=%d removed=%d collateral=%d\n",
+                  iface.addedCount, iface.updatedCount, iface.removedCount, iface.collateralCount );
+    PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
+    return 0;
+}
+
+static int headlessOptimizeBoard( BOARD* board, const char* output, const char* configFile )
+{
+    std::unordered_set<std::string> targetNets;
+    if( configFile )
+    {
+        nlohmann::json cfg;
+        std::ifstream input( configFile );
+        input >> cfg;
+        if( cfg.contains( "nets" ) && cfg["nets"].is_array() )
+            for( const auto& n : cfg["nets"] )
+                targetNets.insert( n.get<std::string>() );
+    }
+
+    std::vector<int> netCodes;
+    std::unordered_set<int> seenCodes;
+    for( PCB_TRACK* tr : board->Tracks() )
+    {
+        if( tr->Type() != PCB_TRACE_T || tr->IsLocked() ) continue;
+        int code = tr->GetNetCode();
+        if( code <= 0 ) continue;
+        std::string nm = tr->GetNetname().ToStdString( wxConvUTF8 );
+        if( !targetNets.empty() && !targetNets.count( nm ) ) continue;
+        if( seenCodes.insert( code ).second )
+            netCodes.push_back( code );
+    }
+
+    int optimizedLines = 0;
+    int segsBefore = (int) board->Tracks().size();
+
+    for( int code : netCodes )
+    {
+        HEADLESS_PNS_IFACE iface;
+        iface.targetBoard = board;
+        iface.allowedNets = { code };
+        iface.allowShove = false;
+
+        LockGuard lockGuard;
+        lockGuard.lockOthers( board, iface.allowedNets, {}, true );
+
+        PNS::ROUTING_SETTINGS settings( nullptr, "" );
+        settings.SetMode( PNS::RM_Walkaround );
+        settings.SetAllowDRCViolations( false );
+
+        PNS::ROUTER router;
+        iface.SetBoard( board );
+        router.SetInterface( &iface );
+        router.LoadSettings( &settings );
+        router.SyncWorld();
+
+        PNS::NODE* world = router.GetWorld();
+        PNS::TOPOLOGY topo( world );
+        std::vector<PNS::SEGMENT*> segs;
+        for( PCB_TRACK* tr : board->Tracks() )
+        {
+            if( tr->Type() != PCB_TRACE_T || tr->GetNetCode() != code || tr->IsLocked() ) continue;
+            if( auto* it = world->FindItemByParent( tr ) )
+                if( it->OfKind( PNS::ITEM::SEGMENT_T ) )
+                    segs.push_back( static_cast<PNS::SEGMENT*>( it ) );
+        }
+
+        // Collect pad (with full pad radius!) and via anchors on this net so optimizer never detaches pads, vias, or T-junctions
+        struct Anchor { VECTOR2I pos; int64_t r; };
+        std::vector<Anchor> netAnchors;
+        for( PAD* pad : board->GetPads() )
+            if( pad->GetNetCode() == code )
+            {
+                const BOX2I bb = pad->GetBoundingBox();
+                int64_t halfMax = std::max<int64_t>( bb.GetWidth(), bb.GetHeight() ) / 2 + 400000;
+                netAnchors.push_back( { pad->GetPosition(), halfMax } );
+            }
+        for( PCB_TRACK* tr : board->Tracks() )
+            if( tr->Type() == PCB_VIA_T && tr->GetNetCode() == code )
+                netAnchors.push_back( { tr->GetPosition(), tr->GetWidth() / 2 + 400000 } );
+
+        // Track endpoint counts per layer+point so any T-junction (degree >= 3) or midpoint T-tap is preserved
+        std::vector<std::pair<int, VECTOR2I>> segEndpoints;
+        for( PCB_TRACK* tr : board->Tracks() )
+        {
+            if( tr->Type() != PCB_TRACE_T || tr->GetNetCode() != code ) continue;
+            int pl = iface.GetPNSLayerFromBoardLayer( tr->GetLayer() );
+            segEndpoints.push_back( { pl, tr->GetStart() } );
+            segEndpoints.push_back( { pl, tr->GetEnd() } );
+        }
+
+        std::unordered_set<PNS::SEGMENT*> visited;
+        PNS::NODE* branch = world->Branch();
+        bool changed = false;
+        for( PNS::SEGMENT* seg : segs )
+        {
+            if( visited.count( seg ) ) continue;
+            PNS::LINE line = branch->AssembleLine( seg );
+            if( line.SegmentCount() < 2 ) continue;
+            for( auto* ls : line.Links() )
+                if( ls && ls->OfKind( PNS::ITEM::SEGMENT_T ) )
+                    visited.insert( static_cast<PNS::SEGMENT*>( ls ) );
+            // Safety: skip lines whose interior touches any pad, via, T-junction (joint degree > 2), or midpoint T-tap
+            bool touchesInteriorAnchor = false;
+            const auto& cl = line.CLine();
+            const int64_t guardR = std::max<int64_t>( line.Width(), 400000 ); // >= 0.4mm
+            const int lineLayer = line.Layer();
+            for( int k = 1; k + 1 < cl.PointCount() && !touchesInteriorAnchor; ++k )
+            {
+                const VECTOR2I& v = cl.CPoint( k );
+                const PNS::JOINT* jt = branch->FindJoint( v, lineLayer, line.Net() );
+                if( !jt || jt->LinkCount() != 2 )
+                {
+                    touchesInteriorAnchor = true;
+                    break;
+                }
+                for( const Anchor& a : netAnchors )
+                {
+                    if( ( v - a.pos ).EuclideanNorm() <= std::max<int64_t>( guardR, a.r ) )
+                    {
+                        touchesInteriorAnchor = true;
+                        break;
+                    }
+                }
+            }
+            // Also guard against interior segments crossing a pad/via (e.g. oblong pads) or midpoint T-taps
+            for( int s = 0; s < cl.SegmentCount() && !touchesInteriorAnchor; ++s )
+            {
+                const SEG segS = cl.CSegment( s );
+                for( const Anchor& a : netAnchors )
+                {
+                    if( ( a.pos - cl.CPoint( 0 ) ).EuclideanNorm() <= a.r
+                        || ( a.pos - cl.CLastPoint() ).EuclideanNorm() <= a.r )
+                        continue;
+                    if( segS.Distance( a.pos ) <= a.r )
+                    {
+                        touchesInteriorAnchor = true;
+                        break;
+                    }
+                }
+                for( const auto& ep : segEndpoints )
+                {
+                    if( ep.first != lineLayer ) continue;
+                    const VECTOR2I& p = ep.second;
+                    if( p == cl.CPoint( 0 ) || p == cl.CLastPoint() ) continue;
+                    bool ownVertex = false;
+                    for( int k = 1; k + 1 < cl.PointCount(); ++k )
+                        if( cl.CPoint( k ) == p ) { ownVertex = true; break; }
+                    if( ownVertex ) continue;
+                    if( segS.Distance( p ) <= guardR )
+                    {
+                        touchesInteriorAnchor = true;
+                        break;
+                    }
+                }
+            }
+            if( touchesInteriorAnchor ) continue;
+
+            PNS::LINE opt( line );
+            int effort = PNS::OPTIMIZER::MERGE_SEGMENTS | PNS::OPTIMIZER::MERGE_OBTUSE
+                         | PNS::OPTIMIZER::MERGE_COLINEAR | PNS::OPTIMIZER::KEEP_TOPOLOGY;
+            if( PNS::OPTIMIZER::Optimize( &opt, effort, branch )
+                && opt.CLine().PointCount() >= 2
+                && opt.CLine().CPoint( 0 ) == cl.CPoint( 0 )
+                && opt.CLine().CLastPoint() == cl.CLastPoint()
+                && ( opt.SegmentCount() < line.SegmentCount()
+                     || opt.CLine().Length() + 1000 < cl.Length() ) )
+            {
+                branch->Remove( &line );
+                branch->Add( opt );
+                changed = true;
+                optimizedLines++;
+            }
+        }
+        if( changed && !iface.refused )
+            router.CommitRouting( branch );
+        else
+            delete branch;
+        lockGuard.restore();
+    }
+
+    int segsAfter = (int) board->Tracks().size();
+    std::fprintf( stderr, "OPTIMIZE nets=%zu lines=%d tracksBefore=%d tracksAfter=%d\n",
+                  netCodes.size(), optimizedLines, segsBefore, segsAfter );
+    PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
+    return 0;
+}
+
+static int headlessTuneNet( BOARD* board, const char* netName, const char* output, const char* configFile )
+{
+    nlohmann::json cfg = nlohmann::json::object();
+    if( configFile )
+    {
+        std::ifstream input( configFile );
+        input >> cfg;
+    }
+    const std::string mode = cfg.value( "mode", "skew" ); // "single" | "diff_pair" | "skew"
+    int targetCode = -1;
+    std::vector<PCB_TRACK*> netSegs;
+    for( PCB_TRACK* tr : board->Tracks() )
+    {
+        if( tr->Type() != PCB_TRACE_T ) continue;
+        if( tr->GetNetname() == wxString::FromUTF8( netName ) )
+        {
+            targetCode = tr->GetNetCode();
+            netSegs.push_back( tr );
+        }
+    }
+    if( targetCode <= 0 || netSegs.empty() )
+        return 4;
+
+    std::unordered_set<int> allowed = { targetCode };
+    if( mode == "diff_pair" || mode == "skew" )
+    {
+        int np = 0, nn = 0;
+        if( DRC_ENGINE::IsNetADiffPair( board, netSegs.front()->GetNet(), np, nn ) )
+        {
+            allowed.insert( np );
+            allowed.insert( nn );
+        }
+    }
+
+    // Sort candidate segments longest-first so we try meandering on the clearest long straight run
+    std::sort( netSegs.begin(), netSegs.end(), []( PCB_TRACK* a, PCB_TRACK* b ) {
+        return a->GetLength() > b->GetLength();
+    } );
+
+    HEADLESS_PNS_IFACE iface;
+    iface.targetBoard = board;
+    iface.allowedNets = allowed;
+    iface.allowShove = false;
+
+    LockGuard lockGuard;
+    lockGuard.lockOthers( board, iface.allowedNets, {}, true );
+
+    PNS::ROUTING_SETTINGS settings( nullptr, "" );
+    settings.SetMode( PNS::RM_Walkaround );
+    settings.SetAllowDRCViolations( false );
+
+    PNS::ROUTER router;
+    iface.SetBoard( board );
+    router.SetInterface( &iface );
+    router.LoadSettings( &settings );
+    if( mode == "single" )
+        router.SetMode( PNS::PNS_MODE_TUNE_SINGLE );
+    else if( mode == "diff_pair" )
+        router.SetMode( PNS::PNS_MODE_TUNE_DIFF_PAIR );
+    else
+        router.SetMode( PNS::PNS_MODE_TUNE_DIFF_PAIR_SKEW );
+    router.SyncWorld();
+
+    bool tuned = false;
+    for( size_t idx = 0; idx < std::min<size_t>( netSegs.size(), 8 ); ++idx )
+    {
+        PCB_TRACK* tr = netSegs[idx];
+        auto* item = router.GetWorld()->FindItemByParent( tr );
+        if( !item ) continue;
+        const int layer = iface.GetPNSLayerFromBoardLayer( tr->GetLayer() );
+        const VECTOR2I p0 = tr->GetStart();
+        const VECTOR2I p1 = tr->GetEnd();
+        const VECTOR2I mid = ( p0 + p1 ) / 2;
+
+        if( !router.StartRouting( p0, item, layer ) )
+            continue;
+
+        if( auto* mp = dynamic_cast<PNS::MEANDER_PLACER_BASE*>( router.Placer() ) )
+        {
+            PNS::MEANDER_SETTINGS ms = mp->MeanderSettings();
+            if( cfg.contains( "targetLengthMm" ) )
+                ms.SetTargetLength( (long long) KiROUND( cfg.at( "targetLengthMm" ).get<double>() * 1e6 ) );
+            if( cfg.contains( "targetSkewMm" ) )
+                ms.SetTargetSkew( KiROUND( cfg.at( "targetSkewMm" ).get<double>() * 1e6 ) );
+            if( cfg.contains( "minAmpMm" ) )
+                ms.m_minAmplitude = KiROUND( cfg.at( "minAmpMm" ).get<double>() * 1e6 );
+            if( cfg.contains( "maxAmpMm" ) )
+                ms.m_maxAmplitude = KiROUND( cfg.at( "maxAmpMm" ).get<double>() * 1e6 );
+            if( cfg.contains( "spacingMm" ) )
+                ms.m_spacing = KiROUND( cfg.at( "spacingMm" ).get<double>() * 1e6 );
+            mp->UpdateSettings( ms );
+        }
+
+        // Sweep across the segment and perpendicular sides to give the meander placer room to place trombones/bumps
+        const VECTOR2I d = p1 - p0;
+        const double dlen = std::hypot( (double) d.x, (double) d.y );
+        const VECTOR2I perp( dlen > 1.0 ? KiROUND( -d.y / dlen * 1.5e6 ) : 0,
+                             dlen > 1.0 ? KiROUND( d.x / dlen * 1.5e6 ) : KiROUND( 1.5e6 ) );
+        const std::vector<VECTOR2I> sweeps = { p1, mid + perp, mid - perp, mid };
+        for( const VECTOR2I& target : sweeps )
+        {
+            router.Move( mid, nullptr );
+            router.Move( target, nullptr );
+            if( router.FixRoute( target, nullptr, true, false ) )
+            {
+                router.CommitRouting();
+                if( !iface.refused && iface.addedCount > 0 )
+                {
+                    tuned = true;
+                    break;
+                }
+            }
+        }
+        if( tuned ) break;
+        router.StopRouting();
+    }
+
+    lockGuard.restore();
+    if( !tuned )
+    {
+        std::fprintf( stderr, "TUNE failed for %s (mode=%s)\n", netName, mode.c_str() );
+        return 1;
+    }
+    std::fprintf( stderr, "TUNE OK %s mode=%s added=%d removed=%d\n",
+                  netName, mode.c_str(), iface.addedCount, iface.removedCount );
+    PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
+    return 0;
+}

@@ -2,7 +2,7 @@
  * pcb_convert — standalone KiCad board CLI, built as a WebAssembly module.
  * The pcbnew-side sibling of sym_convert (pcbjam-mcp 0001 tier 3a).
  *
- *   drc:      pcb_convert --drc [--json] [--strict] [--refill-zones] <file.kicad_pcb> [<out>]
+ *   drc:      pcb_convert --drc [--json] [--strict] [--refill-zones [--filled-board <output.kicad_pcb>]] [--routing-state <out.json>] [--routing-progress <out.json>] <file.kicad_pcb> [<out>]
  *             Headless DRC. Replicates the scripting LoadBoard() path (the
  *             real one is Python-scripting code, stubbed to nullptr in WASM
  *             builds): PCB_IO_MGR::Load + DRC_ENGINE::InitEngine(.kicad_dru)
@@ -39,7 +39,7 @@
  *             files; --minimal-header; --route-oval-holes oval holes as
  *             routed slots instead of the canned G85 slot.
  *
- *   plot:     pcb_convert --plot-board [--pdf] [--layers <a,b,...>]
+ *   plot:     pcb_convert --plot-board [--pdf] [--no-drawing-sheet] [--layers <a,b,...>]
  *                         <file.kicad_pcb> [<out>]
  *             Single SVG (default) or PDF document via PCB_PLOTTER; layers
  *             default to the board's enabled set, or a comma-separated list
@@ -147,6 +147,9 @@
 #include <netlist_reader/pcb_netlist.h>
 #include <tool/tool_manager.h>
 #include <widgets/report_severity.h>
+#include "pcb_routing_state.h"
+#include "pcb_fill_difference.h"
+#include "pcb_place_headless.h"
 
 /** Where --update-from-netlist staged its footprints (pcb_update_headless.cpp). */
 extern std::string g_pcbjamFootprintDir;
@@ -406,11 +409,12 @@ BOARD* loadBoardHeadless( const char* aInPath )
 // Mirrors PCBNEW_JOBS_HANDLER::JobExportDrc with the headless deltas: no
 // parity (kiway/eeschema kiface), zone refill only with --refill-zones (the
 // ZONE_FILLER itself, without the pruned tool framework; the refilled board
-// is never written back — git-integration 0014 §5), no
+// is only serialized to an explicit output file), no
 // footprint-lib preload (the two library tests are force-ignored), markers
 // added straight to the board instead of through a BOARD_COMMIT.
 
-int runDrc( const char* aInPath, bool aJson, bool aStrict, const char* aOutPath, bool aRefill )
+int runDrc( const char* aInPath, bool aJson, bool aStrict, const char* aOutPath, bool aRefill,
+            const char* aFilledBoard, const char* aRoutingState, const char* aRoutingProgress )
 {
     wxFileName fn( wxString::FromUTF8( aInPath ) );
     fn.MakeAbsolute();
@@ -438,19 +442,39 @@ int runDrc( const char* aInPath, bool aJson, bool aStrict, const char* aOutPath,
                 brd->Add( marker );
             } );
 
+    nlohmann::json fillDifference;
+
     // Results must not depend on whether the file was saved with fills
     // (unconnected counts and clearance checks read the filled copper).
     if( aRefill )
     {
         trace( "runDrc: refilling zones" );
-        std::vector<ZONE*> zones;
+        const auto allZones = brd->GetZoneList( true );
+        const std::vector<ZONE*> zones( allZones.begin(), allZones.end() );
 
-        for( ZONE* zone : brd->Zones() )
-            zones.push_back( zone );
+        const bool compareFills = aRoutingProgress && aFilledBoard;
+        SavedZoneFills savedFills;
+        if( compareFills )
+            savedFills = SnapshotZoneFills( *brd );
 
         ZONE_FILLER filler( brd, nullptr );
-        filler.Fill( zones );
+        if( !zones.empty() && !filler.Fill( zones ) )
+        {
+            std::fprintf( stderr, "%s: zone refill failed\n", aInPath );
+            return 4;
+        }
         brd->BuildConnectivity();
+        if( compareFills )
+        {
+            try
+            {
+                fillDifference = MeasureRefilledZones( *brd, savedFills );
+            }
+            catch( const std::exception& error )
+            {
+                std::fprintf( stderr, "KiCad could not compare the zone polygons: %s\n", error.what() );
+            }
+        }
     }
 
     trace( "runDrc: RunTests" );
@@ -502,6 +526,20 @@ int runDrc( const char* aInPath, bool aJson, bool aStrict, const char* aOutPath,
                       (const char*) outPath.ToUTF8() );
         return 4;
     }
+
+    if( aRoutingProgress )
+    {
+        const bool ignored = bds.Ignore( DRCE_UNCONNECTED_ITEMS );
+        const bool limit = !ignored && drcEngine->IsErrorLimitExceeded( DRCE_UNCONNECTED_ITEMS );
+        if( !WriteRoutingProgress( *brd, aRoutingProgress, aRefill, unconnected, ignored, limit, fillDifference ) )
+            std::fprintf( stderr, "could not write optional routing progress\n" );
+    }
+
+    if( aRoutingState && !WriteRoutingState( *brd, aRoutingState ) )
+        return 5;
+
+    if( aFilledBoard )
+        PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( aFilledBoard ), brd );
 
     // Same convention as sym_convert --erc: errors fail; --strict also fails
     // on warnings and unconnected items.
@@ -807,7 +845,7 @@ LSEQ parseLayerList( BOARD* aBrd, const char* aArg, std::string& aError )
 }
 
 
-int runPlotBoard( const char* aInPath, bool aPdf, const char* aLayersArg, const char* aOutPath )
+int runPlotBoard( const char* aInPath, bool aPdf, bool aNoDrawingSheet, const char* aLayersArg, const char* aOutPath )
 {
     wxFileName fn( wxString::FromUTF8( aInPath ) );
     fn.MakeAbsolute();
@@ -863,6 +901,9 @@ int runPlotBoard( const char* aInPath, bool aPdf, const char* aLayersArg, const 
         JOB_EXPORT_PCB_SVG svgJob;
         PCB_PLOTTER::PlotJobToPlotOpts( plotOpts, &svgJob, reporter );
     }
+
+    if( aNoDrawingSheet )
+        plotOpts.SetPlotFrameRef( false );
 
     trace( "runPlotBoard: PCB_PLOTTER::Plot" );
     PCB_PLOTTER plotter( brd, &reporter, plotOpts );
@@ -1671,6 +1712,8 @@ int pcbToolsResaveBoard( const char* aInPath, const char* aOutPath, std::string&
 // Under KICAD_TOOLS_COMBINED (the merged kicad_tools image) this TU compiles
 // as a library: the entry point keeps its name and kicad_tools_main.cpp
 // dispatches to it; the standalone pcb_convert build wraps it in main() below.
+#include "pcb_pns_headless.h"
+
 int pcbConvertMain( int argc, char** argv )
 {
     // Non-tty stderr is fully buffered under emscripten/musl; a CLI's stderr
@@ -1686,6 +1729,59 @@ int pcbConvertMain( int argc, char** argv )
         return 3;
     }
 
+    if( argc >= 2 && std::strcmp( argv[1], "--place-footprints" ) == 0 )
+    {
+        if( argc != 5 )
+            return 2;
+        wxDisableAsserts();
+        BOARD* board = loadBoardHeadless( argv[2] );
+        const int rc = board ? PlaceHeadlessFootprints( *board, argv[3], argv[4] ) : 4;
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
+
+    if( ( argc == 5 || argc == 6 )
+        && ( std::strcmp( argv[1], "--probe-diff-pair" ) == 0 || std::strcmp( argv[1], "--pns-pair" ) == 0 ) )
+    {
+        wxSetAssertHandler( nullptr );
+        BOARD* probe = loadBoardHeadless( argv[2] );
+        int result = probe ? headlessPairProbe( probe, argv[3], argv[4], argc == 6 ? argv[5] : nullptr ) : 4;
+        std::fflush( nullptr );
+        std::_Exit( result );
+    }
+    if( argc == 6 && std::strcmp( argv[1], "--pns-route" ) == 0 )
+    {
+        wxSetAssertHandler( nullptr );
+        BOARD* probe = loadBoardHeadless( argv[2] );
+        int result = probe ? headlessSingleRoute( probe, argv[3], argv[4], argv[5] ) : 4;
+        std::fflush( nullptr );
+        std::_Exit( result );
+    }
+    if( argc == 6 && std::strcmp( argv[1], "--pns-drag" ) == 0 )
+    {
+        wxSetAssertHandler( nullptr );
+        BOARD* probe = loadBoardHeadless( argv[2] );
+        int result = probe ? headlessDragItem( probe, argv[3], argv[4], argv[5] ) : 4;
+        std::fflush( nullptr );
+        std::_Exit( result );
+    }
+    if( ( argc == 4 || argc == 5 ) && std::strcmp( argv[1], "--pns-optimize" ) == 0 )
+    {
+        wxSetAssertHandler( nullptr );
+        BOARD* probe = loadBoardHeadless( argv[2] );
+        int result = probe ? headlessOptimizeBoard( probe, argv[3], argc == 5 ? argv[4] : nullptr ) : 4;
+        std::fflush( nullptr );
+        std::_Exit( result );
+    }
+    if( ( argc == 5 || argc == 6 ) && std::strcmp( argv[1], "--pns-tune" ) == 0 )
+    {
+        wxSetAssertHandler( nullptr );
+        BOARD* probe = loadBoardHeadless( argv[2] );
+        int result = probe ? headlessTuneNet( probe, argv[3], argv[4], argc == 6 ? argv[5] : nullptr ) : 4;
+        std::fflush( nullptr );
+        std::_Exit( result );
+    }
+
     if( argc >= 2 && std::strcmp( argv[1], "--drc" ) == 0 )
     {
         // The minimal headless runtime never registers app settings;
@@ -1696,6 +1792,9 @@ int pcbConvertMain( int argc, char** argv )
         bool json = false;
         bool strict = false;
         bool refill = false;
+        const char* filledBoard = nullptr;
+        const char* routingState = nullptr;
+        const char* routingProgress = nullptr;
         int  arg = 2;
 
         while( arg < argc && std::strncmp( argv[arg], "--", 2 ) == 0 )
@@ -1706,16 +1805,22 @@ int pcbConvertMain( int argc, char** argv )
                 strict = true;
             else if( std::strcmp( argv[arg], "--refill-zones" ) == 0 )
                 refill = true;
+            else if( std::strcmp( argv[arg], "--filled-board" ) == 0 && arg + 1 < argc )
+                filledBoard = argv[++arg];
+            else if( std::strcmp( argv[arg], "--routing-progress" ) == 0 && arg + 1 < argc )
+                routingProgress = argv[++arg];
+            else if( std::strcmp( argv[arg], "--routing-state" ) == 0 && arg + 1 < argc )
+                routingState = argv[++arg];
             else
                 break;
 
             arg++;
         }
 
-        if( arg >= argc )
+        if( arg >= argc || argc - arg > 2 || ( filledBoard && !refill ) )
         {
             std::fprintf( stderr,
-                          "usage: pcb_convert --drc [--json] [--strict] [--refill-zones] <file.kicad_pcb> [<out>]\n" );
+                          "usage: pcb_convert --drc [--json] [--strict] [--refill-zones [--filled-board <output.kicad_pcb>]] [--routing-state <out.json>] [--routing-progress <out.json>] <file.kicad_pcb> [<out>]\n" );
             return 2;
         }
 
@@ -1726,7 +1831,7 @@ int pcbConvertMain( int argc, char** argv )
 
         try
         {
-            rc = runDrc( inPath, json, strict, outPath, refill );
+            rc = runDrc( inPath, json, strict, outPath, refill, filledBoard, routingState, routingProgress );
         }
         catch( const std::exception& e )
         {
@@ -1814,6 +1919,7 @@ int pcbConvertMain( int argc, char** argv )
         wxDisableAsserts();
 
         bool        pdf = false;
+        bool        noDrawingSheet = false;
         const char* layersArg = nullptr;
         int         arg = 2;
 
@@ -1822,6 +1928,10 @@ int pcbConvertMain( int argc, char** argv )
             if( std::strcmp( argv[arg], "--pdf" ) == 0 )
             {
                 pdf = true;
+            }
+            else if( std::strcmp( argv[arg], "--no-drawing-sheet" ) == 0 )
+            {
+                noDrawingSheet = true;
             }
             else if( std::strcmp( argv[arg], "--layers" ) == 0 && arg + 1 < argc )
             {
@@ -1837,7 +1947,7 @@ int pcbConvertMain( int argc, char** argv )
 
         if( arg >= argc )
         {
-            std::fprintf( stderr, "usage: kicad_tools --plot-board [--pdf] [--layers <a,b,...>] "
+            std::fprintf( stderr, "usage: kicad_tools --plot-board [--pdf] [--no-drawing-sheet] [--layers <a,b,...>] "
                                   "<file.kicad_pcb> [<out>]\n" );
             return 2;
         }
@@ -1848,7 +1958,7 @@ int pcbConvertMain( int argc, char** argv )
 
         try
         {
-            rc = runPlotBoard( inPath, pdf, layersArg, outPath );
+            rc = runPlotBoard( inPath, pdf, noDrawingSheet, layersArg, outPath );
         }
         catch( const std::exception& e )
         {
@@ -2027,7 +2137,7 @@ int pcbConvertMain( int argc, char** argv )
     std::fprintf( stderr, "usage: kicad_tools --drc [--json] [--strict] <file.kicad_pcb> [<out>]\n"
                           "       kicad_tools --gerbers <file.kicad_pcb> [<outdir>] [options]\n"
                           "       kicad_tools --drill <file.kicad_pcb> [<outdir>] [options]\n"
-                          "       kicad_tools --plot-board [--pdf] [--layers <a,b,...>] <file.kicad_pcb> [<out>]\n"
+                          "       kicad_tools --plot-board [--pdf] [--no-drawing-sheet] [--layers <a,b,...>] <file.kicad_pcb> [<out>]\n"
                           "       kicad_tools --ipc356 <file.kicad_pcb> [<out.ipc>]\n"
                           "       kicad_tools --fab-components <file.kicad_pcb> [<out.json>]\n"
                           "       kicad_tools --fab-batch <file.kicad_pcb> <outdir> <kind>[,<kind>...] [options]\n"
