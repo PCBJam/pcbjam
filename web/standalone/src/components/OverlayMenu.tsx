@@ -261,10 +261,17 @@ export function OverlayMenu({
     if (!drag.onPointerUp()) setOpen((o) => !o);
   };
 
-  // Default anchor: top-right (the old row's home). After a drag, explicit px.
+  // Default anchor: the drawing area's top right corner, so the button covers neither a
+  // toolbar button nor a pane of KiCad's (WasmTool measures it; 0 with the drawing area
+  // alone, which is the window's corner). The plugin manager's sidebar lies over the editor
+  // without moving the drawing area: the button stays clear of that too. After a drag,
+  // explicit px.
   const style: React.CSSProperties = pos
     ? { left: pos.x, top: pos.y }
-    : { right: "calc(12px + var(--plugin-sidebar-offset, 0px))", top: 12 };
+    : {
+        right: "calc(12px + max(var(--drawing-right, 0px), var(--plugin-sidebar-offset, 0px)))",
+        top: "calc(12px + var(--drawing-top, 0px))",
+      };
   // The panel opens toward the screen's center from wherever the FAB sits.
   const onLeftHalf = pos ? pos.x < window.innerWidth / 2 : false;
   const onTopHalf = pos ? pos.y < window.innerHeight / 2 : true;

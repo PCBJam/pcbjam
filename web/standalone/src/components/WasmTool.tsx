@@ -194,7 +194,8 @@ import { setActiveEditor } from "@/wasm/active-editor";
 import { publishViewport } from "@/wasm/viewport-store";
 import { OverlayHost } from "@/overlay/OverlayHost";
 import { SnapGuides } from "@/overlay/SnapGuides";
-import { DockSides, useDockedRoom } from "@/overlay/DockSides";
+import { DockBackdrops, DockSides, useDockedRoom } from "@/overlay/DockSides";
+import { settleDockRoom, stopDockRoom, type DockRoomModule } from "@/overlay/dock-room";
 import { setTourDoc } from "@/overlay/tours/checkpoints";
 import { savePartAndPlace } from "@/libs/save-part";
 import { installPartCopyBridge } from "@/libs/part-copy";
@@ -402,8 +403,11 @@ export function WasmTool({
   onUseMobileLayout?: () => void;
 }) {
   const containerRef = React.useRef<HTMLDivElement>(null);
-  // Room the docked panels take at the window's sides; the editor gets the rest.
+  // Room the docked panels take at the window's sides. The schematic and the PCB editor
+  // make that room inside their own layout (overlay-system 0009); for every other tool the
+  // editor's box is narrowed by `docked.inset`.
   const docked = useDockedRoom();
+  const rootRef = React.useRef<HTMLDivElement>(null);
   // Reader opt-in (comments-ux 0003 decision 6): plain read-only sessions
   // show comments only when asked, remembered per browser.
   const [readerComments, setReaderComments] = React.useState<boolean>(() => {
@@ -2298,6 +2302,14 @@ export function WasmTool({
           appliedRef.current = toolbars ? "viewer" : chrome === "toolbars" ? null : "hidden";
           setViewerToolbars(toolbars);
         }
+        // Docked panels (overlay-system 0009): can this editor make room for them inside its
+        // own layout, below its top toolbars? Asked once, here: the panels mount after
+        // `ready`, so nothing is docked yet. No: the editor's box is narrowed, as before.
+        await settleDockRoom(win.Module as DockRoomModule | undefined, { log: append });
+        if (disposedRef.current) {
+          stopDockRoom();
+          return;
+        }
         // libs 0028 8.3: once the JS side has every symbol library's rows, let
         // the wasm side pull them in, in short background steps.
         void libIndexPrepared.then((prepared) => {
@@ -2330,6 +2342,8 @@ export function WasmTool({
       // Deferred starters (the sibling-restage idle stagger) check this
       // before creating anything after unmount.
       disposedRef.current = true;
+      // The next editor is asked again whether it makes room for docked panels itself.
+      stopDockRoom();
       // A consent dialog pending at unmount resolves false — the boot IIFE
       // bails without ever starting the download.
       consentResolveRef.current?.(false);
@@ -2757,13 +2771,44 @@ export function WasmTool({
     };
   }, [ready, chromeLayout]);
 
+  // Where the drawing area is in this element, in every layout: the session button's
+  // default spot is its top right corner, so that it covers neither a toolbar button nor a
+  // pane of KiCad's. Zero while only the drawing area is on screen.
+  const [drawingInsets, setDrawingInsets] = React.useState<{ top: number; right: number }>({ top: 0, right: 0 });
+  React.useEffect(() => {
+    if (!ready) return;
+    const measure = () => {
+      const r = glCanvasRect();
+      const root = rootRef.current?.getBoundingClientRect();
+      if (!r || !root) return;
+      const next = {
+        top: Math.max(0, Math.round(r.y - root.top)),
+        right: Math.max(0, Math.round(root.right - (r.x + r.width))),
+      };
+      setDrawingInsets((cur) => (cur.top === next.top && cur.right === next.right ? cur : next));
+    };
+    measure();
+    // KiCad moves the drawing area without telling anyone (a pane opens, a toolbar is
+    // rebuilt): a resize, the editor's note that a docked side moved, and a slow beat.
+    window.addEventListener("resize", measure);
+    window.addEventListener("pcbjam:dock-rects", measure);
+    const tick = window.setInterval(measure, 1000);
+    return () => {
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("pcbjam:dock-rects", measure);
+      window.clearInterval(tick);
+    };
+  }, [ready, chromeLayout, docked.left, docked.right]);
+
   return (
-    <div className="relative w-screen overflow-hidden bg-[#1a1a2e]" style={{
+    <div ref={rootRef} data-dock-root="" className="relative w-screen overflow-hidden bg-[#1a1a2e]" style={{
       // The window below the maintenance bar, when one shows (SiteStatusGate).
       marginTop: "var(--site-status-top, 0px)",
       height: "calc(100vh - var(--site-status-top, 0px))",
       // What covers the window's right edge: the plugin manager's sidebar, and the panels docked right.
       "--plugin-sidebar-offset": `calc(${ready && pluginPocEnabled && pluginView?.kind === 'manager' ? "min(360px, 90vw)" : "0px"} + ${docked.right}px)`,
+      "--drawing-top": `${drawingInsets.top}px`,
+      "--drawing-right": `${drawingInsets.right}px`,
       // Fork on edit: where the drawing area starts while KiCad's toolbars are shown to a viewer.
       ...(chromeInsets
         ? {
@@ -2779,12 +2824,16 @@ export function WasmTool({
         parents every child window. Both ids must exist before the runtime boots,
         mirroring the harness HTML (tests/apps/kicad/<tool>.html).
       */}
-      {/* The editor's box: the window minus the docked panels' sides (overlay-system 0008).
-          wx sizes its main window to it (wx.js's __wxViewportSize reads this mark). */}
-      <div data-wx-viewport="" className="absolute inset-y-0" style={{ left: docked.left, right: docked.right }}>
+      {/* The editor's box. wx sizes its main window to it (wx.js's __wxViewportSize reads this
+          mark). The whole window where the editor makes room for docked panels itself
+          (overlay-system 0009), else the window minus the docked sides (0008). */}
+      <div data-wx-viewport="" className="absolute inset-y-0" style={{ left: docked.inset.left, right: docked.inset.right }}>
         <div ref={containerRef} id="main-window" className="absolute inset-0 h-full w-full" />
       </div>
       <div id="window-container" />
+      {/* Before the panels in the page: where the editor makes the room, a docked side's
+          backdrop and its panels share one z-index, and the later element is on top. */}
+      {ready && !fatal && <DockBackdrops />}
 
       {/* Everything that can throw into React's commit lives INSIDE the
           boundary; the fatal screen and the console panel live OUTSIDE it, so
