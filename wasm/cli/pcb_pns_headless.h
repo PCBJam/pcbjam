@@ -1017,6 +1017,9 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             return item->Parent() == expectedPad;
         std::set<PNS::ITEM*> netItems;
         node->AllItemsInNet( item->Net(), netItems );
+        // Fail-closed safety cap so O(N^2) shape collision BFS cannot stall on huge power/GND nets.
+        if( netItems.size() > 512 )
+            return false;
         std::vector<PNS::ITEM*> vec( netItems.begin(), netItems.end() );
         std::vector<bool> vis( vec.size(), false );
         std::vector<PNS::ITEM*> q;
@@ -1045,7 +1048,9 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 {
                     const SHAPE* sa = cur->Shape( lay );
                     const SHAPE* sb = cand->Shape( lay );
-                    if( sa && sb && sa->Collide( sb, 20000 ) )
+                    // Require actual copper intersection (0 nm clearance) so adjacent non-touching
+                    // segments on the same net cannot falsely bridge two pads.
+                    if( sa && sb && sa->Collide( sb, 0 ) )
                     {
                         hit = true;
                         break;
@@ -1388,24 +1393,35 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     }
 
     // Target arrival helper: resolves LIVE PNS::ITEM* from immutable BOARD_ITEM* on the ACTIVE routing
-    // node (never dereferencing stale pre-FixRoute PNS::ITEM* pointers!) and verifies FindDpPrimitivePair
-    // (fail-closed, requireFound=true) right before every snap!
+    // node (never dereferencing stale pre-FixRoute or pre-FlipPosture PNS::ITEM* pointers!) and verifies
+    // FindDpPrimitivePair (fail-closed, requireFound=true) right before EVERY landing posture!
+    nlohmann::json finalLandingJson = nlohmann::json::object();
     auto trySnap = [&]( const VECTOR2I& targetPt, PAD* targetPad, const DpEndpoint& origTargetEp,
                         PAD* expectedMatePad, const DpEndpoint& expectedMateEp ) -> bool {
-        PNS::NODE* activeNode = ( router.Placer() && router.Placer()->CurrentNode() )
-            ? router.Placer()->CurrentNode()
-            : router.GetWorld();
-        PNS::ITEM* activeTarget = resolveLiveTargetItem( activeNode, targetPad, origTargetEp );
-        if( !activeTarget )
+        auto attemptSnap = [&]( int postureIdx ) -> bool {
+            PNS::NODE* activeNode = ( router.Placer() && router.Placer()->CurrentNode() )
+                ? router.Placer()->CurrentNode()
+                : router.GetWorld();
+            PNS::ITEM* activeTarget = resolveLiveTargetItem( activeNode, targetPad, origTargetEp );
+            if( !activeTarget )
+                return false;
+            nlohmann::json snapCheck = nlohmann::json::object();
+            if( !verifyActualDpPair( activeNode, "landing", targetPt, activeTarget,
+                                     expectedMatePad, expectedMateEp, true, snapCheck ) )
+                return false;
+            if( router.Move( targetPt, activeTarget ) && router.FixRoute( targetPt, activeTarget, false, false ) )
+            {
+                finalLandingJson = snapCheck;
+                finalLandingJson["posture"] = postureIdx;
+                finalLandingJson["targetPad"] = padKey( targetPad );
+                return true;
+            }
             return false;
-        nlohmann::json snapCheck = nlohmann::json::object();
-        if( !verifyActualDpPair( activeNode, "landing", targetPt, activeTarget,
-                                 expectedMatePad, expectedMateEp, true, snapCheck ) )
-            return false;
-        if( router.Move( targetPt, activeTarget ) && router.FixRoute( targetPt, activeTarget, false, false ) )
+        };
+        if( attemptSnap( 0 ) )
             return true;
         router.FlipPosture();
-        if( router.Move( targetPt, activeTarget ) && router.FixRoute( targetPt, activeTarget, false, false ) )
+        if( attemptSnap( 1 ) )
             return true;
         router.FlipPosture();
         return false;
@@ -1444,7 +1460,11 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     {
         emitPnsFailureJson( board, iface, router, "arrive", -1, to, router.GetCurrentLayer(), iface.allowedNets, shove,
                             "Diff pair blocked before reaching target " + padKey( pads[1] ) );
+        lockGuard.restore();
+        return 1;
     }
+    if( !finalLandingJson.empty() )
+        std::fprintf( stderr, "PNS_LANDING: %s\n", finalLandingJson.dump().c_str() );
 
     // Capture resolved stub BOARD_ITEM* parent pointers (safe immutable pointers, never stale PNS::ITEM*)
     std::unordered_set<BOARD_ITEM*> allowedStubUpdates;
@@ -1485,17 +1505,17 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         }
     }
 
-    // Also confirm newly ADDED copper (plus only collinearly-extended resolved stub items, NEVER arbitrary
-    // shoved tracks — Fable D1-fix1 Important #3) physically touches all 4 requested anchors/pads or their
-    // verified exclusive single-pad fanout stub!
+    // Also confirm newly ADDED copper (plus only collinearly-extended resolved stub items that physically
+    // attach to newly added copper or reach the opposite endpoint — NEVER merely shoved stubs, Astra D1-fix2
+    // Important #2) physically touches all 4 requested anchors/pads or their verified single-pad fanout stub!
     constexpr int commitTolNm = 20000;
     std::unordered_set<BOARD_ITEM*> liveBoardTracks;
     for( PCB_TRACK* tr : board->Tracks() )
         liveBoardTracks.insert( tr );
-    auto touchedByCommitted = [&]( PAD* pad, const DpEndpoint& ep ) -> bool {
+    auto touchedByCommitted = [&]( PAD* pad, const DpEndpoint& ep, PAD* oppositePad, const DpEndpoint& oppositeEp ) -> bool {
         if( !pad ) return true;
         const int nc = pad->GetNetCode();
-        auto touchesStubItem = [&]( BOARD_ITEM* bi, BOARD_ITEM* si ) -> bool {
+        auto itemsTouchOnNet = [&]( BOARD_ITEM* bi, BOARD_ITEM* si ) -> bool {
             if( !liveBoardTracks.count( si ) ) return false;
             if( bi->Type() == PCB_VIA_T )
             {
@@ -1517,49 +1537,69 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             }
             return false;
         };
-        auto checkBoardItem = [&]( BOARD_ITEM* bi ) -> bool {
+        auto checkBoardItem = [&]( BOARD_ITEM* bi, PAD* p, const DpEndpoint& e ) -> bool {
             auto* bci = dynamic_cast<BOARD_CONNECTED_ITEM*>( bi );
             if( !bci || bci->GetNetCode() != nc ) return false;
             if( bi->Type() == PCB_VIA_T )
             {
                 auto* v = static_cast<PCB_VIA*>( bi );
-                if( padShapeTouchesVia( pad, v, commitTolNm ) ) return true;
-                if( v->IsOnLayer( ep.layer )
-                    && ( v->GetPosition() - ep.pos ).EuclideanNorm() <= (double) ( v->GetWidth( ep.layer ) / 2 + commitTolNm ) )
+                if( padShapeTouchesVia( p, v, commitTolNm ) ) return true;
+                if( v->IsOnLayer( e.layer )
+                    && ( v->GetPosition() - e.pos ).EuclideanNorm() <= (double) ( v->GetWidth( e.layer ) / 2 + commitTolNm ) )
                     return true;
             }
             else if( bi->Type() == PCB_TRACE_T || bi->Type() == PCB_ARC_T )
             {
                 auto* tr = static_cast<PCB_TRACK*>( bi );
-                if( padShapeTouchesTrack( pad, tr, commitTolNm ) ) return true;
-                if( pointTouchesTrack( ep.pos, ep.layer, tr, commitTolNm ) ) return true;
+                if( padShapeTouchesTrack( p, tr, commitTolNm ) ) return true;
+                if( pointTouchesTrack( e.pos, e.layer, tr, commitTolNm ) ) return true;
             }
-            if( ep.isFanTip )
+            if( e.isFanTip )
             {
-                for( BOARD_ITEM* si : ep.stubItems )
-                    if( si != bi && touchesStubItem( bi, si ) )
+                for( BOARD_ITEM* si : e.stubItems )
+                    if( si != bi && itemsTouchOnNet( bi, si ) )
                         return true;
             }
             return false;
         };
         for( BOARD_ITEM* bi : iface.addedItems )
-            if( checkBoardItem( bi ) ) return true;
+            if( checkBoardItem( bi, pad, ep ) ) return true;
         for( BOARD_ITEM* bi : allowedStubUpdates )
-            if( iface.touchedItems.count( bi ) && checkBoardItem( bi ) ) return true;
+        {
+            if( !iface.touchedItems.count( bi ) || !liveBoardTracks.count( bi ) )
+                continue;
+            if( !checkBoardItem( bi, pad, ep ) )
+                continue;
+            bool joinedNewRoute = false;
+            for( BOARD_ITEM* addBi : iface.addedItems )
+            {
+                auto* abci = dynamic_cast<BOARD_CONNECTED_ITEM*>( addBi );
+                if( abci && abci->GetNetCode() == nc && itemsTouchOnNet( addBi, bi ) )
+                {
+                    joinedNewRoute = true;
+                    break;
+                }
+            }
+            if( !joinedNewRoute && oppositePad && checkBoardItem( bi, oppositePad, oppositeEp ) )
+                joinedNewRoute = true;
+            if( joinedNewRoute )
+                return true;
+        }
         return false;
     };
-    const std::pair<PAD*, const DpEndpoint*> anchorChecks[4] = {
-        { pads[0], &startEp },
-        { pads[1], &endEp },
-        { mateStartPad, &mateStartEp },
-        { mateEndPad, &mateEndEp },
+    struct AnchorPairCheck { PAD* pad; const DpEndpoint* ep; PAD* oppPad; const DpEndpoint* oppEp; };
+    const AnchorPairCheck anchorChecks[4] = {
+        { pads[0], &startEp, pads[1], &endEp },
+        { pads[1], &endEp, pads[0], &startEp },
+        { mateStartPad, &mateStartEp, mateEndPad, &mateEndEp },
+        { mateEndPad, &mateEndEp, mateStartPad, &mateStartEp },
     };
     for( const auto& ac : anchorChecks )
     {
-        if( ac.first && !touchedByCommitted( ac.first, *ac.second ) )
+        if( ac.pad && !touchedByCommitted( ac.pad, *ac.ep, ac.oppPad, *ac.oppEp ) )
         {
             std::fprintf( stderr, "PNS committed %d items without touching requested anchor %s\n",
-                          iface.addedCount, padKey( ac.first ).c_str() );
+                          iface.addedCount, padKey( ac.pad ).c_str() );
             return 3;
         }
     }
