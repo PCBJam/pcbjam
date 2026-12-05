@@ -559,6 +559,33 @@ struct LockGuard
     ~LockGuard() { restore(); }
 };
 
+static void emitPnsResult( bool committed, int exitCode, const std::string& reason, const std::string& anchor = "" )
+{
+    nlohmann::json resLog = { { "committed", committed }, { "exit", exitCode } };
+    if( !reason.empty() ) resLog["reason"] = reason;
+    if( !anchor.empty() ) resLog["anchor"] = anchor;
+    std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
+}
+
+static bool saveBoardSafe( const char* output, BOARD* board )
+{
+    try
+    {
+        PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
+        return true;
+    }
+    catch( const std::exception& ex )
+    {
+        std::fprintf( stderr, "PCB_IO_MGR::Save failed for %s: %s\n", output ? output : "<null>", ex.what() );
+    }
+    catch( ... )
+    {
+        std::fprintf( stderr, "PCB_IO_MGR::Save failed for %s: unknown error\n", output ? output : "<null>" );
+    }
+    emitPnsResult( false, 5, "save_failed" );
+    return false;
+}
+
 static int headlessPairProbe( BOARD* board, const char* netName, const char* output, const char* configFile )
 {
     nlohmann::json plan = { { "reverse", false }, { "steps", nlohmann::json::array() } };
@@ -1160,6 +1187,11 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         {
             own = ( chosenParent == expectedMatePad ) ? PadOwnership::MATCH : PadOwnership::MISMATCH;
         }
+        else if( chosenParent && ( chosenParent == expectedMatePad || chosenParent == expectedMateEp.boardParent ) )
+        {
+            // Cheap O(1) direct-identity match BEFORE gathering >512 net items (Commit D1-fix5)
+            own = PadOwnership::MATCH;
+        }
         else
         {
             std::set<PNS::ITEM*> mateNetItems;
@@ -1168,10 +1200,6 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             if( mateNetVec.size() > kMaxOwnershipNetItems )
             {
                 own = PadOwnership::NET_TOO_LARGE;
-            }
-            else if( chosenParent && ( chosenParent == expectedMatePad || chosenParent == expectedMateEp.boardParent ) )
-            {
-                own = PadOwnership::MATCH;
             }
             else
             {
@@ -1236,8 +1264,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                             !startMateOk ? from : to,
                             iface.GetPNSLayerFromBoardLayer( !startMateOk ? startEp.layer : endEp.layer ),
                             iface.allowedNets, shove, msg );
-        nlohmann::json resLog = { { "saved", false }, { "exit", 4 }, { "reason", tooLarge ? "net_too_large" : "mate_verify" } };
-        std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
+        emitPnsResult( false, 4, tooLarge ? "net_too_large" : "mate_verify" );
         lockGuard.restore();
         return 4;
     }
@@ -1251,6 +1278,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         if( !okL )
         {
             std::fprintf( stderr, "Invalid startLayer: %s\n", lName.c_str() );
+            emitPnsResult( false, 4, "invalid_start_layer" );
             return 4;
         }
     }
@@ -1259,7 +1287,10 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     PNS::SIZES_SETTINGS sizes( router.Sizes() );
     iface.SetStartLayerFromPNS( layer );
     if( !iface.ImportSizes( sizes, a, a->Net(), from ) )
+    {
+        emitPnsResult( false, 4, "import_sizes_failed" );
         return 4;
+    }
     if( plan.contains( "width" ) )
     {
         int w = KiROUND( plan.at( "width" ).get<double>() * 1e6 );
@@ -1515,8 +1546,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     {
         emitPnsFailureJson( board, iface, router, "arrive", -1, to, router.GetCurrentLayer(), iface.allowedNets, shove,
                             "Diff pair blocked before reaching target " + padKey( pads[1] ) );
-        nlohmann::json resLog = { { "saved", false }, { "exit", 1 }, { "reason", iface.refused ? "refused" : "arrive" } };
-        std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
+        emitPnsResult( false, 1, iface.refused ? "refused" : "arrive" );
         lockGuard.restore();
         return 1;
     }
@@ -1543,8 +1573,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     {
         std::fprintf( stderr, "PNS refused=%d added=%d updated=%d removed=%d\n",
                       (int) iface.refused, iface.addedCount, iface.updatedCount, iface.removedCount );
-        nlohmann::json resLog = { { "saved", false }, { "exit", 1 }, { "reason", iface.refused ? "refused" : "no_added_copper" } };
-        std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
+        emitPnsResult( false, 1, iface.refused ? "refused" : "no_added_copper" );
         return 1;
     }
 
@@ -1560,8 +1589,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                           iface.addedCount, iface.updatedCount, iface.removedCount,
                           padKey( pr.first ).c_str(), padKey( pr.second ).c_str(),
                           router.GetCurrentLayer() );
-            nlohmann::json resLog = { { "saved", false }, { "exit", 3 }, { "reason", "disconnected" } };
-            std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
+            emitPnsResult( false, 3, "disconnected" );
             return 3;
         }
     }
@@ -1673,14 +1701,16 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         {
             std::fprintf( stderr, "PNS committed %d items without touching requested anchor %s\n",
                           iface.addedCount, padKey( ac.pad ).c_str() );
-            nlohmann::json resLog = { { "saved", false }, { "exit", 3 }, { "reason", "anchor_unattached" }, { "anchor", padKey( ac.pad ) } };
-            std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
+            emitPnsResult( false, 3, "anchor_unattached", padKey( ac.pad ) );
             return 3;
         }
     }
 
+    if( !saveBoardSafe( output, board ) )
+        return 5;
+
     nlohmann::json okResult = {
-        { "saved", true },
+        { "committed", true },
         { "exit", 0 },
         { "added", iface.addedCount },
         { "updated", iface.updatedCount },
@@ -1693,7 +1723,6 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     std::fprintf( stderr, "PNS_RESULT: %s\n", okResult.dump().c_str() );
     std::fprintf( stderr, "OK added=%d updated=%d removed=%d collateral=%d\n",
                   iface.addedCount, iface.updatedCount, iface.removedCount, iface.collateralCount );
-    PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
     return 0;
 }
 
@@ -1790,7 +1819,8 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
             return ep;
         }
         const VECTOR2I pt( KiROUND( xMm * 1e6 ), KiROUND( yMm * 1e6 ) );
-        double bestDist = 200000.0; // 0.20 mm snap tolerance to existing same-net copper
+        // Exact 0 nm physical copper contact on `bl` (Commit D1-fix5: NO 0.20 mm air-gap snap, NO off-layer blind via!)
+        double bestDist = 1e18;
         BOARD_CONNECTED_ITEM* bestBoardItem = nullptr;
         VECTOR2I bestPos = pt;
 
@@ -1799,38 +1829,32 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
             if( tr->GetNetCode() != netCode ) continue;
             if( tr->Type() == PCB_VIA_T )
             {
-                double d = ( tr->GetPosition() - pt ).EuclideanNorm();
+                auto* v = static_cast<PCB_VIA*>( tr );
+                if( !v->IsOnLayer( bl ) ) continue;
+                const double d = ( v->GetPosition() - pt ).EuclideanNorm();
+                if( d <= (double) ( v->GetWidth( bl ) / 2 ) && d < bestDist )
+                {
+                    bestDist = d;
+                    bestBoardItem = v;
+                    bestPos = v->GetPosition();
+                }
+            }
+            else if( ( tr->Type() == PCB_TRACE_T || tr->Type() == PCB_ARC_T ) && tr->GetLayer() == bl )
+            {
+                if( !pointTouchesTrack( pt, bl, tr, 0 ) ) continue;
+                VECTOR2I candPos = pt;
+                double d = 0.0;
+                if( tr->Type() == PCB_TRACE_T )
+                {
+                    SEG seg( tr->GetStart(), tr->GetEnd() );
+                    candPos = seg.NearestPoint( pt );
+                    d = ( candPos - pt ).EuclideanNorm();
+                }
                 if( d < bestDist )
                 {
                     bestDist = d;
                     bestBoardItem = tr;
-                    bestPos = tr->GetPosition();
-                }
-            }
-            else if( tr->Type() == PCB_TRACE_T && tr->GetLayer() == bl )
-            {
-                double d0 = ( tr->GetStart() - pt ).EuclideanNorm();
-                if( d0 < bestDist )
-                {
-                    bestDist = d0;
-                    bestBoardItem = tr;
-                    bestPos = tr->GetStart();
-                }
-                double d1 = ( tr->GetEnd() - pt ).EuclideanNorm();
-                if( d1 < bestDist )
-                {
-                    bestDist = d1;
-                    bestBoardItem = tr;
-                    bestPos = tr->GetEnd();
-                }
-                SEG seg( tr->GetStart(), tr->GetEnd() );
-                VECTOR2I np = seg.NearestPoint( pt );
-                double dn = ( np - pt ).EuclideanNorm();
-                if( dn < bestDist )
-                {
-                    bestDist = dn;
-                    bestBoardItem = tr;
-                    bestPos = np;
+                    bestPos = candPos;
                 }
             }
         }
@@ -1838,9 +1862,9 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         {
             for( PAD* pad : fp->Pads() )
             {
-                if( pad->GetNetCode() != netCode || !pad->IsOnLayer( bl ) ) continue;
-                double d = ( pad->GetPosition() - pt ).EuclideanNorm();
-                if( d < bestDist )
+                if( pad->GetNetCode() != netCode || !padShapeTouchesPoint( pad, bl, pt, 0 ) ) continue;
+                const double d = ( pad->GetPosition() - pt ).EuclideanNorm();
+                if( !bestBoardItem || d < bestDist )
                 {
                     bestDist = d;
                     bestBoardItem = pad;
@@ -2075,6 +2099,8 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
     if( !startEp.item || !endEp.item || !startEp.boardItem || !endEp.boardItem )
     {
         std::fprintf( stderr, "Single route could not resolve PNS items for endpoints\n" );
+        emitPnsResult( false, 4, "invalid_endpoint",
+                       !startEp.item ? ( hasStartAt ? "startAt" : sKey ) : ( hasEndAt ? "endAt" : eKey ) );
         lockGuard.restore();
         return 4;
     }
@@ -2088,6 +2114,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         if( !okL )
         {
             std::fprintf( stderr, "Invalid startLayer: %s\n", lName.c_str() );
+            emitPnsResult( false, 4, "invalid_start_layer" );
             lockGuard.restore();
             return 4;
         }
@@ -2097,6 +2124,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
     iface.SetStartLayerFromPNS( layer );
     if( !iface.ImportSizes( sizes, startEp.item, startEp.item->Net(), startEp.pos ) )
     {
+        emitPnsResult( false, 4, "import_sizes_failed" );
         lockGuard.restore();
         return 4;
     }
@@ -2116,6 +2144,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         emitPnsFailureJson( board, iface, router, "start", -1, startEp.pos, layer, iface.allowedNets, shove,
                             "Single start failed at " + startEp.label );
         std::fprintf( stderr, "Single start failed at %s\n", startEp.label.c_str() );
+        emitPnsResult( false, 1, "start", startEp.label );
         lockGuard.restore();
         return 1;
     }
@@ -2192,6 +2221,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                 emitPnsFailureJson( board, iface, router, "switch_layer", i, pt, here, iface.allowedNets, shove,
                                     "Single switch layer failed" );
                 std::fprintf( stderr, "Single switch layer failed at step %d\n", i );
+                emitPnsResult( false, 1, "switch_layer" );
                 lockGuard.restore();
                 return 1;
             }
@@ -2203,6 +2233,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                 emitPnsFailureJson( board, iface, router, "step", i, pt, here, iface.allowedNets, shove,
                                     "Single move failed" );
                 std::fprintf( stderr, "Single move failed at step %d\n", i );
+                emitPnsResult( false, 1, "step" );
                 lockGuard.restore();
                 return 1;
             }
@@ -2238,6 +2269,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         emitPnsFailureJson( board, iface, router, "arrive", i, endEp.pos, finalLayer,
                             iface.allowedNets, shove, "Single arrival failed at " + endEp.label );
         std::fprintf( stderr, "Single arrival failed at %s\n", endEp.label.c_str() );
+        emitPnsResult( false, 1, "arrive", endEp.label );
         lockGuard.restore();
         return 1;
     }
@@ -2248,31 +2280,32 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
     {
         emitPnsFailureJson( board, iface, router, "refused", i, endEp.pos, finalLayer,
                             iface.allowedNets, shove, "Mutation refused by lock policy" );
+        emitPnsResult( false, 1, "refused" );
         return 1;
     }
 
     board->BuildConnectivity();
-    // Re-resolve live BOARD_CONNECTED_ITEM* for coordinate endpoints (in case PNS collinear-merge
-    // replaced the original PCB_TRACK* segment with a merged segment!). Pads are immutable.
+    // Re-resolve live BOARD_CONNECTED_ITEM* for coordinate endpoints using exact 0 nm physical copper contact
+    // on `ep.layer` (Commit D1-fix5: NO 30 um air-gap tolerance, NO off-layer blind via match!). Pads are immutable.
     auto findLiveAnchor = [&]( const SingleEndpoint& ep, bool isCoord ) -> BOARD_CONNECTED_ITEM* {
         if( !isCoord ) return ep.boardItem;
-        constexpr double tolNm = 30000.0;
         for( FOOTPRINT* fp : board->Footprints() )
             for( PAD* p : fp->Pads() )
-                if( p->GetNetCode() == netCode && p->IsOnLayer( ep.layer )
-                    && ( p->GetPosition() - ep.pos ).EuclideanNorm() <= tolNm )
+                if( p->GetNetCode() == netCode && padShapeTouchesPoint( p, ep.layer, ep.pos, 0 ) )
                     return p;
         for( PCB_TRACK* tr : board->Tracks() )
         {
             if( tr->GetNetCode() != netCode ) continue;
             if( tr->Type() == PCB_VIA_T )
             {
-                if( ( tr->GetPosition() - ep.pos ).EuclideanNorm() <= tolNm ) return tr;
+                auto* v = static_cast<PCB_VIA*>( tr );
+                if( v->IsOnLayer( ep.layer )
+                    && ( v->GetPosition() - ep.pos ).EuclideanNorm() <= (double) ( v->GetWidth( ep.layer ) / 2 ) )
+                    return v;
             }
-            else if( tr->Type() == PCB_TRACE_T && tr->GetLayer() == ep.layer )
+            else if( ( tr->Type() == PCB_TRACE_T || tr->Type() == PCB_ARC_T ) && tr->GetLayer() == ep.layer )
             {
-                SEG s( tr->GetStart(), tr->GetEnd() );
-                if( s.Distance( ep.pos ) <= tolNm ) return tr;
+                if( pointTouchesTrack( ep.pos, ep.layer, tr, 0 ) ) return tr;
             }
         }
         return nullptr;
@@ -2283,13 +2316,27 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                                      : std::vector<BOARD_CONNECTED_ITEM*>{};
     if( !liveStart || !liveEnd || std::find( connected.begin(), connected.end(), liveEnd ) == connected.end() )
     {
+        const std::string badAnchor = !liveStart ? startEp.label : endEp.label;
         emitPnsFailureJson( board, iface, router, "connect", i, endEp.pos, finalLayer,
                             iface.allowedNets, shove,
                             "Single route did not connect " + startEp.label + " to " + endEp.label );
         std::fprintf( stderr, "Single route did not connect %s to %s\n", startEp.label.c_str(), endEp.label.c_str() );
+        emitPnsResult( false, 3, "anchor_unattached", badAnchor );
         return 3;
     }
 
+    if( !saveBoardSafe( output, board ) )
+        return 5;
+
+    nlohmann::json okResult = {
+        { "committed", true },
+        { "exit", 0 },
+        { "added", iface.addedCount },
+        { "updated", iface.updatedCount },
+        { "removed", iface.removedCount },
+        { "collateral", iface.collateralCount },
+    };
+    std::fprintf( stderr, "PNS_RESULT: %s\n", okResult.dump().c_str() );
     std::string viaInfo;
     if( !placedVias.empty() )
     {
@@ -2306,7 +2353,6 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
     std::fprintf( stderr, "OK added=%d updated=%d removed=%d collateral=%d%s\n",
                   iface.addedCount, iface.updatedCount, iface.removedCount, iface.collateralCount,
                   viaInfo.c_str() );
-    PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
     return 0;
 }
 
