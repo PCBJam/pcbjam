@@ -753,20 +753,24 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 netTracks.push_back( tr );
         }
 
-        constexpr int tolNm = 15000; // 0.015 mm
+        // Exact layer-specific copper contact (0 nm) so a 10 um air gap can NEVER substitute a
+        // disconnected via/stub for a named pad (Astra D1-fix3 Critical #1); nearTolNm is used ONLY
+        // to deduplicate coincident tip coordinates.
+        constexpr int contactTolNm = 0;
+        constexpr int nearTolNm = 15000; // 0.015 mm
         auto nearPt = [&]( const VECTOR2I& p1, const VECTOR2I& p2 ) {
-            return ( p1 - p2 ).EuclideanNorm() <= (double) tolNm;
+            return ( p1 - p2 ).EuclideanNorm() <= (double) nearTolNm;
         };
 
         std::vector<PCB_VIA*> padVias;
         for( PCB_VIA* v : netVias )
-            if( padShapeTouchesVia( pad, v, tolNm ) )
+            if( padShapeTouchesVia( pad, v, contactTolNm ) )
                 padVias.push_back( v );
 
         auto touchesOtherVia = [&]( const PCB_VIA* v ) -> bool {
             for( FOOTPRINT* fp : board->Footprints() )
                 for( PAD* other : fp->Pads() )
-                    if( other != pad && other->GetNetCode() == nc && padShapeTouchesVia( other, v, tolNm ) )
+                    if( other != pad && other->GetNetCode() == nc && padShapeTouchesVia( other, v, contactTolNm ) )
                         return true;
             return false;
         };
@@ -791,6 +795,8 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 {
                     out.item = viaItem;
                     out.boardParent = bestVia;
+                    out.stubItems.clear();
+                    out.stubItems.push_back( bestVia );
                     out.pos = bestVia->GetPosition();
                     out.hasVia = true;
                     out.kind = "via";
@@ -804,7 +810,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             return out;
         }
 
-        // BFS from pad along same-net tracks & vias using layer-specific effective copper shapes
+        // BFS from pad along same-net tracks & vias using layer-specific effective copper shapes (0 nm contact)
         std::vector<bool> vis( netTracks.size(), false );
         std::vector<size_t> q;
         std::vector<PCB_VIA*> qVias = padVias;
@@ -816,12 +822,12 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         for( size_t i = 0; i < netTracks.size(); i++ )
         {
             PCB_TRACK* tr = netTracks[i];
-            bool hit = padShapeTouchesTrack( pad, tr, tolNm );
+            bool hit = padShapeTouchesTrack( pad, tr, contactTolNm );
             if( !hit )
             {
                 for( PCB_VIA* v : padVias )
                 {
-                    if( viaTouchesTrack( v, tr, tolNm ) )
+                    if( viaTouchesTrack( v, tr, contactTolNm ) )
                     {
                         hit = true;
                         break;
@@ -840,7 +846,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             std::vector<PCB_VIA*> curVias;
             for( PCB_VIA* v : netVias )
             {
-                if( viaTouchesTrack( v, cur, tolNm ) )
+                if( viaTouchesTrack( v, cur, contactTolNm ) )
                 {
                     curVias.push_back( v );
                     recordVia( v );
@@ -850,11 +856,11 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             {
                 if( vis[j] ) continue;
                 PCB_TRACK* cand = netTracks[j];
-                bool connected = tracksTouch( cur, cand, tolNm );
+                bool connected = tracksTouch( cur, cand, contactTolNm );
                 if( !connected )
                 {
                     for( PCB_VIA* v : curVias )
-                        if( viaTouchesTrack( v, cand, tolNm ) ) { connected = true; break; }
+                        if( viaTouchesTrack( v, cand, contactTolNm ) ) { connected = true; break; }
                 }
                 if( connected )
                 {
@@ -870,7 +876,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         }
 
         // Guard (Commit D1): only follow pure single-pad fanout stubs — NEVER hijack already-routed
-        // multi-pad chains (checked against layer-specific effective pad copper shapes, not centers!).
+        // multi-pad chains (checked against layer-specific effective pad copper shapes, 0 nm contact!).
         // On a VIPPO pad with a pure pad-only via, preserve `bindPurePadVia()` so PNS still knows
         // the bare pad has a via without following the multi-pad track.
         for( FOOTPRINT* fp : board->Footprints() )
@@ -881,7 +887,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                     continue;
                 for( size_t idx : q )
                 {
-                    if( padShapeTouchesTrack( other, netTracks[idx], tolNm ) )
+                    if( padShapeTouchesTrack( other, netTracks[idx], contactTolNm ) )
                     {
                         bindPurePadVia();
                         return out;
@@ -889,7 +895,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 }
                 for( PCB_VIA* v : qVias )
                 {
-                    if( padShapeTouchesVia( other, v, tolNm ) )
+                    if( padShapeTouchesVia( other, v, contactTolNm ) )
                     {
                         bindPurePadVia();
                         return out;
@@ -913,7 +919,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             VECTOR2I pts[2] = { tr->GetStart(), tr->GetEnd() };
             for( const VECTOR2I& ep : pts )
             {
-                if( padShapeTouchesPoint( pad, tr->GetLayer(), ep, tolNm ) )
+                if( padShapeTouchesPoint( pad, tr->GetLayer(), ep, contactTolNm ) )
                     continue;
                 bool onPadVia = false;
                 for( PCB_VIA* pv : padVias )
@@ -923,21 +929,21 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 std::vector<PCB_VIA*> epVias;
                 for( PCB_VIA* v : netVias )
                     if( v->IsOnLayer( tr->GetLayer() )
-                        && ( ep - v->GetPosition() ).EuclideanNorm() <= (double) ( v->GetWidth( tr->GetLayer() ) / 2 + tolNm ) )
+                        && ( ep - v->GetPosition() ).EuclideanNorm() <= (double) ( v->GetWidth( tr->GetLayer() ) / 2 ) )
                         epVias.push_back( v );
                 int deg = 0;
                 for( size_t j : q )
                 {
                     if( j == idx ) continue;
                     PCB_TRACK* o = netTracks[j];
-                    if( pointTouchesTrack( ep, tr->GetLayer(), o, tolNm ) )
+                    if( pointTouchesTrack( ep, tr->GetLayer(), o, contactTolNm ) )
                     {
                         deg++;
                         continue;
                     }
                     for( PCB_VIA* v : epVias )
                     {
-                        if( viaTouchesTrack( v, o, tolNm ) )
+                        if( viaTouchesTrack( v, o, contactTolNm ) )
                         {
                             deg++;
                             break;
@@ -955,7 +961,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                         {
                             if( v->IsOnLayer( tc.layer ) && v->IsOnLayer( tr->GetLayer() )
                                 && ( ep - v->GetPosition() ).EuclideanNorm()
-                                       <= (double) ( std::max( v->GetWidth( tc.layer ), v->GetWidth( tr->GetLayer() ) ) / 2 + tolNm ) )
+                                       <= (double) ( std::max( v->GetWidth( tc.layer ), v->GetWidth( tr->GetLayer() ) ) / 2 ) )
                             {
                                 dup = true;
                                 break;
@@ -1007,25 +1013,24 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
 
     const auto from = startEp.pos, to = endEp.pos;
 
-    // Check in `node` whether `item` belongs exclusively to `expectedPad` (exact pad match for SOLID_T,
-    // or physical-copper BFS inside `node` reaching `expectedPad` and NO other same-net pad — safe even
-    // when KiCad PNS shoves a fanout stub segment mid-route and replaces its PNS::ITEM* with Parent()==nullptr!).
-    auto pnsItemExclusivelyOnPad = [&]( PNS::NODE* node, PNS::ITEM* item, PAD* expectedPad ) -> bool {
-        if( !node || !item || !expectedPad )
-            return false;
+    enum class PadOwnership { MATCH, MISMATCH, NET_TOO_LARGE };
+    constexpr size_t kMaxOwnershipNetItems = 512;
+
+    // Check in pre-gathered `netVec` whether `item` belongs exclusively to `expectedPad` (exact pad match
+    // for SOLID_T, or 0 nm copper-contact BFS reaching `expectedPad` and NO other same-net pad).
+    // Returns NET_TOO_LARGE distinctly when `netVec.size() > 512` (Fable D1-fix3 Important #4 / Astra Minor #1).
+    auto pnsItemExclusivelyOnPad = [&]( const std::vector<PNS::ITEM*>& netVec, PNS::ITEM* item, PAD* expectedPad ) -> PadOwnership {
+        if( !item || !expectedPad )
+            return PadOwnership::MISMATCH;
         if( item->Kind() == PNS::ITEM::SOLID_T )
-            return item->Parent() == expectedPad;
-        std::set<PNS::ITEM*> netItems;
-        node->AllItemsInNet( item->Net(), netItems );
-        // Fail-closed safety cap so O(N^2) shape collision BFS cannot stall on huge power/GND nets.
-        if( netItems.size() > 512 )
-            return false;
-        std::vector<PNS::ITEM*> vec( netItems.begin(), netItems.end() );
-        std::vector<bool> vis( vec.size(), false );
+            return ( item->Parent() == expectedPad ) ? PadOwnership::MATCH : PadOwnership::MISMATCH;
+        if( netVec.size() > kMaxOwnershipNetItems )
+            return PadOwnership::NET_TOO_LARGE;
+        std::vector<bool> vis( netVec.size(), false );
         std::vector<PNS::ITEM*> q;
         q.push_back( item );
-        for( size_t i = 0; i < vec.size(); i++ )
-            if( vec[i] == item ) vis[i] = true;
+        for( size_t i = 0; i < netVec.size(); i++ )
+            if( netVec[i] == item ) vis[i] = true;
         bool hitExpected = false;
         bool hitOther = false;
         for( size_t qi = 0; qi < q.size(); qi++ )
@@ -1036,10 +1041,10 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 if( cur->Parent() == expectedPad ) hitExpected = true;
                 else if( cur->Parent() && cur->Parent()->Type() == PCB_PAD_T ) hitOther = true;
             }
-            for( size_t j = 0; j < vec.size(); j++ )
+            for( size_t j = 0; j < netVec.size(); j++ )
             {
                 if( vis[j] ) continue;
-                PNS::ITEM* cand = vec[j];
+                PNS::ITEM* cand = netVec[j];
                 if( !cur->Layers().Overlaps( cand->Layers() ) ) continue;
                 const int lo = std::max( cur->Layers().Start(), cand->Layers().Start() );
                 const int hi = std::min( cur->Layers().End(), cand->Layers().End() );
@@ -1048,8 +1053,6 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 {
                     const SHAPE* sa = cur->Shape( lay );
                     const SHAPE* sb = cand->Shape( lay );
-                    // Require actual copper intersection (0 nm clearance) so adjacent non-touching
-                    // segments on the same net cannot falsely bridge two pads.
                     if( sa && sb && sa->Collide( sb, 0 ) )
                     {
                         hit = true;
@@ -1063,32 +1066,32 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 }
             }
         }
-        return hitExpected && !hitOther;
+        return ( hitExpected && !hitOther ) ? PadOwnership::MATCH : PadOwnership::MISMATCH;
     };
 
-    // Resolve a LIVE PNS::ITEM* in `node` via `AllItemsInNet` (which searches both the active branch
-    // and m_world while automatically excluding any overridden/deleted pre-shove items!).
+    // Resolve a LIVE PNS::ITEM* in `node` via a SINGLE `AllItemsInNet` gather (Astra D1-fix3 Minor #1).
     auto resolveLiveTargetItem = [&]( PNS::NODE* node, PAD* targetPad, const DpEndpoint& origEp ) -> PNS::ITEM* {
         if( !node || !targetPad ) return nullptr;
         PNS::ITEM* rootPad = router.GetWorld() ? router.GetWorld()->FindItemByParent( targetPad ) : nullptr;
         if( !rootPad ) return nullptr;
         std::set<PNS::ITEM*> netItems;
         node->AllItemsInNet( rootPad->Net(), netItems );
+        std::vector<PNS::ITEM*> netVec( netItems.begin(), netItems.end() );
         if( origEp.boardParent )
         {
-            for( PNS::ITEM* it : netItems )
+            for( PNS::ITEM* it : netVec )
                 if( it->Parent() == origEp.boardParent )
                     return it;
         }
-        if( origEp.isFanTip )
+        if( origEp.isFanTip && netVec.size() <= kMaxOwnershipNetItems )
         {
             PNS::ITEM* best = nullptr;
             double bestD = 1e18;
-            for( PNS::ITEM* it : netItems )
+            for( PNS::ITEM* it : netVec )
             {
                 if( !it->OfKind( PNS::ITEM::SEGMENT_T | PNS::ITEM::ARC_T | PNS::ITEM::VIA_T ) )
                     continue;
-                if( !pnsItemExclusivelyOnPad( node, it, targetPad ) )
+                if( pnsItemExclusivelyOnPad( netVec, it, targetPad ) != PadOwnership::MATCH )
                     continue;
                 VECTOR2I anchor = it->Anchor( 0 );
                 double d = ( anchor - origEp.pos ).EuclideanNorm();
@@ -1101,7 +1104,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             }
             if( best ) return best;
         }
-        for( PNS::ITEM* it : netItems )
+        for( PNS::ITEM* it : netVec )
             if( it->Parent() == targetPad )
                 return it;
         return nullptr;
@@ -1143,23 +1146,62 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         };
         if( !expectedMatePad )
             return true;
-        const BOARD_ITEM* chosenParent = chosenMate ? chosenMate->Parent() : nullptr;
-        const bool mateMatches = chosenMate && (
-            ( chosenParent && ( chosenParent == expectedMatePad || chosenParent == expectedMateEp.boardParent ) )
-            || pnsItemExclusivelyOnPad( node, chosenMate, expectedMatePad )
-        );
-        if( !mateMatches )
+        if( !chosenMate )
+        {
+            actualOut["mismatch"] = true;
+            actualOut["requestedMate"] = padKey( expectedMatePad );
+            std::fprintf( stderr, "PNS_MATE_MISMATCH %s: requested mate %s, KiCad FindDpPrimitivePair chose none\n",
+                          role, padKey( expectedMatePad ).c_str() );
+            return false;
+        }
+        const BOARD_ITEM* chosenParent = chosenMate->Parent();
+        PadOwnership own = PadOwnership::MISMATCH;
+        if( chosenMate->Kind() == PNS::ITEM::SOLID_T )
+        {
+            own = ( chosenParent == expectedMatePad ) ? PadOwnership::MATCH : PadOwnership::MISMATCH;
+        }
+        else
+        {
+            std::set<PNS::ITEM*> mateNetItems;
+            node->AllItemsInNet( chosenMate->Net(), mateNetItems );
+            std::vector<PNS::ITEM*> mateNetVec( mateNetItems.begin(), mateNetItems.end() );
+            if( mateNetVec.size() > kMaxOwnershipNetItems )
+            {
+                own = PadOwnership::NET_TOO_LARGE;
+            }
+            else if( chosenParent && ( chosenParent == expectedMatePad || chosenParent == expectedMateEp.boardParent ) )
+            {
+                own = PadOwnership::MATCH;
+            }
+            else
+            {
+                own = pnsItemExclusivelyOnPad( mateNetVec, chosenMate, expectedMatePad );
+            }
+        }
+        if( own == PadOwnership::NET_TOO_LARGE )
+        {
+            actualOut["ok"] = false;
+            actualOut["netTooLarge"] = true;
+            actualOut["requestedMate"] = padKey( expectedMatePad );
+            actualOut["error"] = "net exceeds 512-item ownership check limit";
+            std::fprintf( stderr,
+                          "PNS_NET_TOO_LARGE %s: net exceeds %zu-item ownership check limit for requested mate %s\n",
+                          role, kMaxOwnershipNetItems, padKey( expectedMatePad ).c_str() );
+            return false;
+        }
+        if( own != PadOwnership::MATCH )
         {
             actualOut["mismatch"] = true;
             actualOut["requestedMate"] = padKey( expectedMatePad );
             std::fprintf( stderr,
                           "PNS_MATE_MISMATCH %s: requested mate %s, KiCad FindDpPrimitivePair chose %s (%s at %.3f,%.3f)\n",
                           role, padKey( expectedMatePad ).c_str(),
-                          chosenMate ? pnsItemKindName( chosenMate->Kind() ).c_str() : "none",
+                          pnsItemKindName( chosenMate->Kind() ).c_str(),
                           chosenMatePad.empty() ? "non-pad" : chosenMatePad.c_str(),
                           (double) chosenMatePos.x / 1e6, (double) chosenMatePos.y / 1e6 );
             return false;
         }
+        actualOut["verifiedMatePad"] = padKey( expectedMatePad );
         return true;
     };
 
@@ -1181,12 +1223,21 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     }
     if( !startMateOk || !endMateOk )
     {
-        const std::string msg = !startMateOk
-            ? ( "KiCad FindDpPrimitivePair launch mate mismatch for requested " + ( mateStartPad ? padKey( mateStartPad ) : padKey( pads[0] ) ) )
-            : ( "KiCad FindDpPrimitivePair landing mate mismatch for requested " + ( mateEndPad ? padKey( mateEndPad ) : padKey( pads[1] ) ) );
-        emitPnsFailureJson( board, iface, router, "mate_verify", -1, !startMateOk ? from : to,
+        const nlohmann::json& badCheck = !startMateOk ? actualStartJson : actualEndJson;
+        const bool tooLarge = badCheck.value( "netTooLarge", false );
+        const std::string msg = tooLarge
+            ? ( "Ownership check refused: mate net exceeds 512-item limit for "
+                + ( !startMateOk ? ( mateStartPad ? padKey( mateStartPad ) : padKey( pads[0] ) )
+                                 : ( mateEndPad ? padKey( mateEndPad ) : padKey( pads[1] ) ) ) )
+            : ( !startMateOk
+                ? ( "KiCad FindDpPrimitivePair launch mate mismatch for requested " + ( mateStartPad ? padKey( mateStartPad ) : padKey( pads[0] ) ) )
+                : ( "KiCad FindDpPrimitivePair landing mate mismatch for requested " + ( mateEndPad ? padKey( mateEndPad ) : padKey( pads[1] ) ) ) );
+        emitPnsFailureJson( board, iface, router, tooLarge ? "net_too_large" : "mate_verify", -1,
+                            !startMateOk ? from : to,
                             iface.GetPNSLayerFromBoardLayer( !startMateOk ? startEp.layer : endEp.layer ),
                             iface.allowedNets, shove, msg );
+        nlohmann::json resLog = { { "saved", false }, { "exit", 4 }, { "reason", tooLarge ? "net_too_large" : "mate_verify" } };
+        std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
         lockGuard.restore();
         return 4;
     }
@@ -1412,8 +1463,12 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             if( router.Move( targetPt, activeTarget ) && router.FixRoute( targetPt, activeTarget, false, false ) )
             {
                 finalLandingJson = snapCheck;
+                finalLandingJson.erase( "ok" );
+                finalLandingJson["snapOk"] = true;
                 finalLandingJson["posture"] = postureIdx;
                 finalLandingJson["targetPad"] = padKey( targetPad );
+                if( expectedMatePad )
+                    finalLandingJson["verifiedMatePad"] = padKey( expectedMatePad );
                 return true;
             }
             return false;
@@ -1460,6 +1515,8 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     {
         emitPnsFailureJson( board, iface, router, "arrive", -1, to, router.GetCurrentLayer(), iface.allowedNets, shove,
                             "Diff pair blocked before reaching target " + padKey( pads[1] ) );
+        nlohmann::json resLog = { { "saved", false }, { "exit", 1 }, { "reason", iface.refused ? "refused" : "arrive" } };
+        std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
         lockGuard.restore();
         return 1;
     }
@@ -1470,7 +1527,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     std::unordered_set<BOARD_ITEM*> allowedStubUpdates;
     for( const DpEndpoint* epPtr : { &startEp, &endEp, &mateStartEp, &mateEndEp } )
     {
-        if( epPtr->isFanTip )
+        if( epPtr->isFanTip || epPtr->hasVia )
         {
             if( epPtr->boardParent )
                 allowedStubUpdates.insert( epPtr->boardParent );
@@ -1486,6 +1543,8 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     {
         std::fprintf( stderr, "PNS refused=%d added=%d updated=%d removed=%d\n",
                       (int) iface.refused, iface.addedCount, iface.updatedCount, iface.removedCount );
+        nlohmann::json resLog = { { "saved", false }, { "exit", 1 }, { "reason", iface.refused ? "refused" : "no_added_copper" } };
+        std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
         return 1;
     }
 
@@ -1501,20 +1560,25 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                           iface.addedCount, iface.updatedCount, iface.removedCount,
                           padKey( pr.first ).c_str(), padKey( pr.second ).c_str(),
                           router.GetCurrentLayer() );
+            nlohmann::json resLog = { { "saved", false }, { "exit", 3 }, { "reason", "disconnected" } };
+            std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
             return 3;
         }
     }
 
-    // Also confirm newly ADDED copper (plus only collinearly-extended resolved stub items that physically
-    // attach to newly added copper or reach the opposite endpoint — NEVER merely shoved stubs, Astra D1-fix2
-    // Important #2) physically touches all 4 requested anchors/pads or their verified single-pad fanout stub!
-    constexpr int commitTolNm = 20000;
+    // Confirm newly ADDED copper (or a collinearly-extended resolved stub that joins newly added copper
+    // or reaches the opposite endpoint) BOTH belongs to each requested pad's actual KiCad electrical
+    // connected component (`connectivity->GetConnectedItems(pad)`) AND makes 0 nm copper contact with
+    // the pad or its verified live stub copper (never trusting cached coordinates alone — Astra D1-fix3 Critical #1).
+    constexpr int commitContactTolNm = 0;
     std::unordered_set<BOARD_ITEM*> liveBoardTracks;
     for( PCB_TRACK* tr : board->Tracks() )
         liveBoardTracks.insert( tr );
     auto touchedByCommitted = [&]( PAD* pad, const DpEndpoint& ep, PAD* oppositePad, const DpEndpoint& oppositeEp ) -> bool {
         if( !pad ) return true;
         const int nc = pad->GetNetCode();
+        const auto padCompVec = connectivity->GetConnectedItems( pad );
+        std::unordered_set<BOARD_ITEM*> padComp( padCompVec.begin(), padCompVec.end() );
         auto itemsTouchOnNet = [&]( BOARD_ITEM* bi, BOARD_ITEM* si ) -> bool {
             if( !liveBoardTracks.count( si ) ) return false;
             if( bi->Type() == PCB_VIA_T )
@@ -1523,65 +1587,74 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 if( si->Type() == PCB_VIA_T )
                 {
                     auto* sv = static_cast<PCB_VIA*>( si );
-                    return ( v->GetLayerSet() & sv->GetLayerSet() & LSET::AllCuMask() ).any()
-                        && ( v->GetPosition() - sv->GetPosition() ).EuclideanNorm() <= (double) ( v->GetWidth( F_Cu ) / 2 + sv->GetWidth( F_Cu ) / 2 + commitTolNm );
+                    LSET common = v->GetLayerSet() & sv->GetLayerSet() & LSET::AllCuMask();
+                    for( PCB_LAYER_ID lay : common.CuStack() )
+                    {
+                        if( ( v->GetPosition() - sv->GetPosition() ).EuclideanNorm()
+                            <= (double) ( v->GetWidth( lay ) / 2 + sv->GetWidth( lay ) / 2 ) )
+                            return true;
+                    }
+                    return false;
                 }
-                return viaTouchesTrack( v, static_cast<PCB_TRACK*>( si ), commitTolNm );
+                return viaTouchesTrack( v, static_cast<PCB_TRACK*>( si ), commitContactTolNm );
             }
             if( bi->Type() == PCB_TRACE_T || bi->Type() == PCB_ARC_T )
             {
                 auto* tr = static_cast<PCB_TRACK*>( bi );
                 if( si->Type() == PCB_VIA_T )
-                    return viaTouchesTrack( static_cast<PCB_VIA*>( si ), tr, commitTolNm );
-                return tracksTouch( tr, static_cast<PCB_TRACK*>( si ), commitTolNm );
+                    return viaTouchesTrack( static_cast<PCB_VIA*>( si ), tr, commitContactTolNm );
+                return tracksTouch( tr, static_cast<PCB_TRACK*>( si ), commitContactTolNm );
             }
             return false;
         };
-        auto checkBoardItem = [&]( BOARD_ITEM* bi, PAD* p, const DpEndpoint& e ) -> bool {
+        auto checkBoardItem = [&]( BOARD_ITEM* bi, PAD* p, const DpEndpoint& e,
+                                   const std::unordered_set<BOARD_ITEM*>& compSet ) -> bool {
             auto* bci = dynamic_cast<BOARD_CONNECTED_ITEM*>( bi );
             if( !bci || bci->GetNetCode() != nc ) return false;
+            if( !compSet.count( bi ) ) return false;
             if( bi->Type() == PCB_VIA_T )
             {
                 auto* v = static_cast<PCB_VIA*>( bi );
-                if( padShapeTouchesVia( p, v, commitTolNm ) ) return true;
-                if( v->IsOnLayer( e.layer )
-                    && ( v->GetPosition() - e.pos ).EuclideanNorm() <= (double) ( v->GetWidth( e.layer ) / 2 + commitTolNm ) )
-                    return true;
+                if( padShapeTouchesVia( p, v, commitContactTolNm ) ) return true;
             }
             else if( bi->Type() == PCB_TRACE_T || bi->Type() == PCB_ARC_T )
             {
                 auto* tr = static_cast<PCB_TRACK*>( bi );
-                if( padShapeTouchesTrack( p, tr, commitTolNm ) ) return true;
-                if( pointTouchesTrack( e.pos, e.layer, tr, commitTolNm ) ) return true;
+                if( padShapeTouchesTrack( p, tr, commitContactTolNm ) ) return true;
             }
-            if( e.isFanTip )
+            if( e.isFanTip || e.hasVia )
             {
                 for( BOARD_ITEM* si : e.stubItems )
-                    if( si != bi && itemsTouchOnNet( bi, si ) )
+                    if( si != bi && compSet.count( si ) && itemsTouchOnNet( bi, si ) )
                         return true;
             }
             return false;
         };
         for( BOARD_ITEM* bi : iface.addedItems )
-            if( checkBoardItem( bi, pad, ep ) ) return true;
+            if( checkBoardItem( bi, pad, ep, padComp ) ) return true;
         for( BOARD_ITEM* bi : allowedStubUpdates )
         {
             if( !iface.touchedItems.count( bi ) || !liveBoardTracks.count( bi ) )
                 continue;
-            if( !checkBoardItem( bi, pad, ep ) )
+            if( !checkBoardItem( bi, pad, ep, padComp ) )
                 continue;
             bool joinedNewRoute = false;
             for( BOARD_ITEM* addBi : iface.addedItems )
             {
                 auto* abci = dynamic_cast<BOARD_CONNECTED_ITEM*>( addBi );
-                if( abci && abci->GetNetCode() == nc && itemsTouchOnNet( addBi, bi ) )
+                if( abci && abci->GetNetCode() == nc && padComp.count( addBi ) && itemsTouchOnNet( addBi, bi ) )
                 {
                     joinedNewRoute = true;
                     break;
                 }
             }
-            if( !joinedNewRoute && oppositePad && checkBoardItem( bi, oppositePad, oppositeEp ) )
-                joinedNewRoute = true;
+            if( !joinedNewRoute && oppositePad )
+            {
+                const auto oppVec = connectivity->GetConnectedItems( oppositePad );
+                std::unordered_set<BOARD_ITEM*> oppComp( oppVec.begin(), oppVec.end() );
+                if( checkBoardItem( bi, oppositePad, oppositeEp, oppComp ) )
+                    joinedNewRoute = true;
+            }
             if( joinedNewRoute )
                 return true;
         }
@@ -1600,10 +1673,24 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         {
             std::fprintf( stderr, "PNS committed %d items without touching requested anchor %s\n",
                           iface.addedCount, padKey( ac.pad ).c_str() );
+            nlohmann::json resLog = { { "saved", false }, { "exit", 3 }, { "reason", "anchor_unattached" }, { "anchor", padKey( ac.pad ) } };
+            std::fprintf( stderr, "PNS_RESULT: %s\n", resLog.dump().c_str() );
             return 3;
         }
     }
 
+    nlohmann::json okResult = {
+        { "saved", true },
+        { "exit", 0 },
+        { "added", iface.addedCount },
+        { "updated", iface.updatedCount },
+        { "removed", iface.removedCount },
+        { "collateral", iface.collateralCount },
+    };
+    if( finalLandingJson.contains( "posture" ) ) okResult["posture"] = finalLandingJson["posture"];
+    if( finalLandingJson.contains( "targetPad" ) ) okResult["targetPad"] = finalLandingJson["targetPad"];
+    if( finalLandingJson.contains( "verifiedMatePad" ) ) okResult["verifiedMatePad"] = finalLandingJson["verifiedMatePad"];
+    std::fprintf( stderr, "PNS_RESULT: %s\n", okResult.dump().c_str() );
     std::fprintf( stderr, "OK added=%d updated=%d removed=%d collateral=%d\n",
                   iface.addedCount, iface.updatedCount, iface.removedCount, iface.collateralCount );
     PCB_IO_MGR::Save( PCB_IO_MGR::KICAD_SEXP, wxString::FromUTF8( output ), board );
@@ -1798,13 +1885,14 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         }
         if( netTracks.empty() ) return out;
 
-        constexpr int tolNm = 15000;
+        constexpr int contactTolNm = 0;
+        constexpr int nearTolNm = 15000;
         auto nearPt = [&]( const VECTOR2I& p1, const VECTOR2I& p2 ) {
-            return ( p1 - p2 ).EuclideanNorm() <= (double) tolNm;
+            return ( p1 - p2 ).EuclideanNorm() <= (double) nearTolNm;
         };
         std::vector<PCB_VIA*> padVias;
         for( PCB_VIA* v : netVias )
-            if( padShapeTouchesVia( pad, v, tolNm ) )
+            if( padShapeTouchesVia( pad, v, contactTolNm ) )
                 padVias.push_back( v );
 
         std::vector<bool> vis( netTracks.size(), false );
@@ -1818,12 +1906,12 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         for( size_t i = 0; i < netTracks.size(); i++ )
         {
             PCB_TRACK* tr = netTracks[i];
-            bool hit = padShapeTouchesTrack( pad, tr, tolNm );
+            bool hit = padShapeTouchesTrack( pad, tr, contactTolNm );
             if( !hit )
             {
                 for( PCB_VIA* v : padVias )
                 {
-                    if( viaTouchesTrack( v, tr, tolNm ) )
+                    if( viaTouchesTrack( v, tr, contactTolNm ) )
                     {
                         hit = true;
                         break;
@@ -1842,7 +1930,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
             std::vector<PCB_VIA*> curVias;
             for( PCB_VIA* v : netVias )
             {
-                if( viaTouchesTrack( v, cur, tolNm ) )
+                if( viaTouchesTrack( v, cur, contactTolNm ) )
                 {
                     curVias.push_back( v );
                     recordVia( v );
@@ -1852,11 +1940,11 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
             {
                 if( vis[j] ) continue;
                 PCB_TRACK* cand = netTracks[j];
-                bool connected = tracksTouch( cur, cand, tolNm );
+                bool connected = tracksTouch( cur, cand, contactTolNm );
                 if( !connected )
                 {
                     for( PCB_VIA* v : curVias )
-                        if( viaTouchesTrack( v, cand, tolNm ) ) { connected = true; break; }
+                        if( viaTouchesTrack( v, cand, contactTolNm ) ) { connected = true; break; }
                 }
                 if( connected )
                 {
@@ -1868,17 +1956,17 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         if( q.empty() ) return out;
 
         // Guard (Commit D1): only follow pure single-pad fanout stubs — check layer-specific
-        // effective copper shapes on every other same-net pad (never bypass via padHasVia).
+        // effective copper shapes on every other same-net pad (0 nm contact, never bypass via padHasVia).
         for( FOOTPRINT* fp : board->Footprints() )
         {
             for( PAD* other : fp->Pads() )
             {
                 if( other == pad || other->GetNetCode() != netCode ) continue;
                 for( size_t idx : q )
-                    if( padShapeTouchesTrack( other, netTracks[idx], tolNm ) )
+                    if( padShapeTouchesTrack( other, netTracks[idx], contactTolNm ) )
                         return out;
                 for( PCB_VIA* v : qVias )
-                    if( padShapeTouchesVia( other, v, tolNm ) )
+                    if( padShapeTouchesVia( other, v, contactTolNm ) )
                         return out;
             }
         }
@@ -1897,7 +1985,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
             VECTOR2I pts[2] = { tr->GetStart(), tr->GetEnd() };
             for( const VECTOR2I& ep : pts )
             {
-                if( padShapeTouchesPoint( pad, tr->GetLayer(), ep, tolNm ) ) continue;
+                if( padShapeTouchesPoint( pad, tr->GetLayer(), ep, contactTolNm ) ) continue;
                 bool onPadVia = false;
                 for( PCB_VIA* pv : padVias )
                     if( nearPt( ep, pv->GetPosition() ) ) { onPadVia = true; break; }
@@ -1905,21 +1993,21 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                 std::vector<PCB_VIA*> epVias;
                 for( PCB_VIA* v : netVias )
                     if( v->IsOnLayer( tr->GetLayer() )
-                        && ( ep - v->GetPosition() ).EuclideanNorm() <= (double) ( v->GetWidth( tr->GetLayer() ) / 2 + tolNm ) )
+                        && ( ep - v->GetPosition() ).EuclideanNorm() <= (double) ( v->GetWidth( tr->GetLayer() ) / 2 ) )
                         epVias.push_back( v );
                 int deg = 0;
                 for( size_t j : q )
                 {
                     if( j == idx ) continue;
                     PCB_TRACK* o = netTracks[j];
-                    if( pointTouchesTrack( ep, tr->GetLayer(), o, tolNm ) )
+                    if( pointTouchesTrack( ep, tr->GetLayer(), o, contactTolNm ) )
                     {
                         deg++;
                         continue;
                     }
                     for( PCB_VIA* v : epVias )
                     {
-                        if( viaTouchesTrack( v, o, tolNm ) )
+                        if( viaTouchesTrack( v, o, contactTolNm ) )
                         {
                             deg++;
                             break;
@@ -1937,7 +2025,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                         {
                             if( v->IsOnLayer( tc.layer ) && v->IsOnLayer( tr->GetLayer() )
                                 && ( ep - v->GetPosition() ).EuclideanNorm()
-                                       <= (double) ( std::max( v->GetWidth( tc.layer ), v->GetWidth( tr->GetLayer() ) ) / 2 + tolNm ) )
+                                       <= (double) ( std::max( v->GetWidth( tc.layer ), v->GetWidth( tr->GetLayer() ) ) / 2 ) )
                             {
                                 dup = true;
                                 break;
