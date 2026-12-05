@@ -163,6 +163,7 @@ import { ReportProblemHost } from "@/components/ReportProblemDialog";
 import { FENCE_SAVE_MESSAGE, FenceOverlay } from "@/components/wasm-tool/FenceOverlay";
 import { LibLoadingOverlay } from "@/components/wasm-tool/LibLoadingOverlay";
 import { NoticeStack, type FileGoneNotice } from "@/components/wasm-tool/NoticeStack";
+import { EDITOR_TOP } from "@/lib/top-room";
 import { FollowBanner, SessionMenu } from "@/components/wasm-tool/SessionMenu";
 import { useLibNotices } from "@/components/wasm-tool/useLibNotices";
 import { useLocalFonts } from "@/components/wasm-tool/useLocalFonts";
@@ -2759,9 +2760,10 @@ export function WasmTool({
 
   return (
     <div className="relative w-screen overflow-hidden bg-[#1a1a2e]" style={{
-      // The window below the maintenance bar, when one shows (SiteStatusGate).
-      marginTop: "var(--site-status-top, 0px)",
-      height: "calc(100vh - var(--site-status-top, 0px))",
+      // The window below the bars above it (maintenance, preflight, the editor's
+      // own banners: lib/top-room, issue #70).
+      marginTop: EDITOR_TOP,
+      height: `calc(100vh - ${EDITOR_TOP})`,
       // What covers the window's right edge: the plugin manager's sidebar, and the panels docked right.
       "--plugin-sidebar-offset": `calc(${ready && pluginPocEnabled && pluginView?.kind === 'manager' ? "min(360px, 90vw)" : "0px"} + ${docked.right}px)`,
       // Fork on edit: where the drawing area starts while KiCad's toolbars are shown to a viewer.

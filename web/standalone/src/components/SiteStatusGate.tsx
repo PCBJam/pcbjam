@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { SiteStatusBar, SiteStatusOverlay } from "@pcbjam/ui";
 import type { SiteView } from "@pcbjam/shared/site-status";
 import { APP_URL } from "@/lib/config";
 import { siteStatus } from "@/lib/site-status";
+import { SITE_STATUS_TOP_VAR, useTopRoom } from "@/lib/top-room";
 
 function useSiteView(): SiteView {
   const [view, setView] = useState<SiteView>(() => siteStatus.getView());
@@ -11,45 +12,6 @@ function useSiteView(): SiteView {
     return siteStatus.subscribe(setView);
   }, []);
   return view;
-}
-
-/** The bar's height, for whoever makes room for it (WasmTool's box starts below it). */
-export const SITE_STATUS_TOP_VAR = "--site-status-top";
-
-/**
- * Publishes the bar's height as {@link SITE_STATUS_TOP_VAR} on the page, and sends a window
- * 'resize' when it changes, so wx sizes its main window to the editor's box again (as a
- * docked panel does, overlay/DockSides).
- */
-function useBarRoom(shown: boolean) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = ref.current;
-    const root = document.documentElement;
-    let last = root.style.getPropertyValue(SITE_STATUS_TOP_VAR) || "0px";
-    let raf = 0;
-    const set = (px: number) => {
-      const next = `${px}px`;
-      if (next === last) return;
-      last = next;
-      root.style.setProperty(SITE_STATUS_TOP_VAR, next);
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
-    };
-    if (!el) {
-      set(0);
-      return () => cancelAnimationFrame(raf);
-    }
-    const measure = () => set(el.offsetHeight);
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => {
-      ro.disconnect();
-      cancelAnimationFrame(raf);
-    };
-  }, [shown]);
-  return ref;
 }
 
 /**
@@ -61,7 +23,7 @@ function useBarRoom(shown: boolean) {
 export function SiteStatusGate() {
   const view = useSiteView();
   const app = APP_URL?.replace(/\/$/, "") ?? null;
-  const barRef = useBarRoom(view.kind !== "ok");
+  const barRef = useTopRoom(SITE_STATUS_TOP_VAR, view.kind !== "ok");
   return (
     <>
       {view.kind !== "ok" && (

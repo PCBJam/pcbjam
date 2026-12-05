@@ -7,6 +7,7 @@ import type { LibSetNotice } from "./useLibNotices";
 import type { SharedTabsNotice } from "@/recovery/useTabCensus";
 import { toast, type ExternalToast } from "@pcbjam/ui";
 import * as React from "react";
+import { NOTICE_TOP, NOTICE_TOP_VAR, useTopRoom } from "@/lib/top-room";
 
 /** The open document was deleted / moved by a collaborator's file op
  *  (project-page 0003): nothing typed from here on can be saved. */
@@ -143,6 +144,11 @@ export function NoticeStack({
     onDismissSharedTabs,
   );
 
+  // Issue #70: the persistent banners push the editor down (they used to
+  // cover KiCad's menu bar), as the maintenance bar does.
+  const bannerShown = !!(saveBlocked || syncTooLarge || fileGone);
+  const bannerRef = useTopRoom(NOTICE_TOP_VAR, bannerShown);
+
   return (
     <>
       {/* Lib pre-sync warming IDB after the editor opened (big set) — the ONLY
@@ -170,49 +176,44 @@ export function NoticeStack({
         </div>
       )}
 
-      {/* A save path is durably BLOCKED (CAS conflict / unknown commit state) —
-          persistent full-width banner, no auto-dismiss: subsequent Ctrl+S on
-          the path is absorbed by the save lane, so this must stay visible. */}
-      {saveBlocked && (
-        <div
-          data-testid="save-blocked-banner"
-          className="absolute inset-x-0 top-0 z-40 bg-red-900/95 px-4 py-2 text-center text-xs font-medium text-red-100 shadow-lg"
-        >
-          {saveBlocked.message}
-        </div>
-      )}
+      {bannerShown && (
+        <div ref={bannerRef} className="fixed inset-x-0 z-40 shadow-lg" style={{ top: NOTICE_TOP }}>
+          {/* The open file no longer exists under this name — first: it
+              explains every symptom that follows. */}
+          {fileGone && (
+            <div data-testid="file-gone-banner" className="bg-red-900/95 px-4 py-2 text-center text-xs font-medium text-red-100">
+              {fileGone.movedTo ? (
+                <>
+                  {fileGone.path} was moved to {fileGone.movedTo.path} by {fileGone.by ?? "a collaborator"}.{" "}
+                  <a data-testid="file-gone-open" className="underline" href={fileGone.movedTo.href}>
+                    Open it there
+                  </a>{" "}
+                  - edits made here are no longer saved.
+                </>
+              ) : (
+                <>
+                  {fileGone.path} was deleted by {fileGone.by ?? "a collaborator"} - edits made here are no
+                  longer saved.
+                </>
+              )}
+            </div>
+          )}
 
-      {/* A change too large to sync stopped this document's sync - persistent:
-          nothing typed from here on is saved, until a reload. */}
-      {syncTooLarge && (
-        <div
-          data-testid="sync-too-large-banner"
-          className="absolute inset-x-0 top-0 z-40 bg-red-900/95 px-4 py-2 text-center text-xs font-medium text-red-100 shadow-lg"
-        >
-          {syncTooLarge}
-        </div>
-      )}
+          {/* A save path is durably BLOCKED (CAS conflict / unknown commit
+              state) — no auto-dismiss: subsequent Ctrl+S on the path is
+              absorbed by the save lane, so this must stay visible. */}
+          {saveBlocked && (
+            <div data-testid="save-blocked-banner" className="bg-red-900/95 px-4 py-2 text-center text-xs font-medium text-red-100">
+              {saveBlocked.message}
+            </div>
+          )}
 
-      {/* The open file no longer exists under this name — persistent, above
-          the save-blocked banner: it explains every symptom that follows. */}
-      {fileGone && (
-        <div
-          data-testid="file-gone-banner"
-          className="absolute inset-x-0 top-0 z-50 bg-red-900/95 px-4 py-2 text-center text-xs font-medium text-red-100 shadow-lg"
-        >
-          {fileGone.movedTo ? (
-            <>
-              {fileGone.path} was moved to {fileGone.movedTo.path} by {fileGone.by ?? "a collaborator"}.{" "}
-              <a data-testid="file-gone-open" className="underline" href={fileGone.movedTo.href}>
-                Open it there
-              </a>{" "}
-              - edits made here are no longer saved.
-            </>
-          ) : (
-            <>
-              {fileGone.path} was deleted by {fileGone.by ?? "a collaborator"} - edits made here are no
-              longer saved.
-            </>
+          {/* A change too large to sync stopped this document's sync: nothing
+              typed from here on is saved, until a reload. */}
+          {syncTooLarge && (
+            <div data-testid="sync-too-large-banner" className="bg-red-900/95 px-4 py-2 text-center text-xs font-medium text-red-100">
+              {syncTooLarge}
+            </div>
           )}
         </div>
       )}

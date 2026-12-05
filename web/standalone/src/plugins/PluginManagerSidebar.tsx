@@ -26,6 +26,7 @@ import { approvalOrder } from '@pcbjam/shared';
 import { updatePcb } from './update-pcb';
 import { pickPoint } from './pick-point';
 import { clearHighlight, highlight } from './highlight';
+import { frameView } from './frame';
 import { directPermissions } from '@pcbjam/plugin-platform/network-contract.mjs';
 import { KICAD_VERSION_DIR } from '@/wasm/constants';
 import { useTrustedPrompt } from '@/overlay/trusted-prompts';
@@ -265,6 +266,7 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
           updatePcb: (request, signal) => updatePcb(request, signal, (changes, s) => requestUser<boolean>(s, finish => ({ kind: 'updatePcb', changes, finish }))),
           pickPoint: (prompt, signal) => pickPoint(prompt, liveRef.current.tool, signal),
           highlight: async (request) => highlight(request),
+          frame: async (request) => frameView(request, liveRef.current.tool),
           openFile: async (path, signal) => {
             if (!await requestUser<boolean>(signal, finish => ({ kind: 'openFile', path, finish }))) return { status: 'cancelled' as const };
             window.location.assign(fileUrl(path));

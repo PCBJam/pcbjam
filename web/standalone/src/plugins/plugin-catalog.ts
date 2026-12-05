@@ -103,6 +103,7 @@ export interface PackageHost {
       pickPoint?(prompt: string, signal: AbortSignal): Promise<{ x: number; y: number } | null>;
       openFile?(path: string, signal: AbortSignal): Promise<{ status: 'opened' | 'cancelled' }>;
       highlight?(request: { ids: string[]; nets: string[]; durationMs: number }): Promise<{ highlighted: string[]; missing: string[]; nets: string[]; missingNets: string[] }>;
+      frame?(request: { x?: number; y?: number; halfW?: number; halfH?: number; refs?: string[] }): Promise<{ framed: { x: number; y: number; halfW: number; halfH: number } | null; ids: string[]; missing: string[] }>;
       hashServing?: { userId: string; uiOrigin: string; placementEnabled: boolean; editsEnabled?: boolean };
       selectItems?(ids: string[], signal: AbortSignal): Promise<{ selected: string[]; held: string[]; missing: string[] }>;
       saveFile?(

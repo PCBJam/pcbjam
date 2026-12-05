@@ -4,6 +4,7 @@ import { Button } from "@pcbjam/ui";
 import { BlockingDialog } from "./BlockingDialog";
 import { probeCapabilities, type CapabilityReport } from "./capabilities";
 import { isMobileMode } from "@/lib/mobile-mode";
+import { PREFLIGHT_TOP, PREFLIGHT_TOP_VAR, useTopRoom } from "@/lib/top-room";
 
 /**
  * Wraps the tool boot with a device-capability check (feature 0001). On mount it
@@ -56,6 +57,9 @@ export function PreflightGate({ children }: { children: React.ReactNode }) {
   const hasFatal = report.fatal.length > 0;
   const hasWarnings = report.warnings.length > 0;
 
+  // Issue #70: the banner pushes the editor down instead of covering its menu bar.
+  const bannerRef = useTopRoom(PREFLIGHT_TOP_VAR, hasWarnings && !bannerHidden && (!hasFatal || override));
+
   // Fatal + not yet overridden: block before children mount (no asset fetch).
   if (hasFatal && !override) {
     return (
@@ -74,6 +78,7 @@ export function PreflightGate({ children }: { children: React.ReactNode }) {
     <>
       {showBanner && (
         <PreflightBanner
+          barRef={bannerRef}
           report={report}
           onDismiss={() => setBannerHidden(true)}
           onDontShowAgain={() => {
@@ -92,16 +97,21 @@ export function PreflightGate({ children }: { children: React.ReactNode }) {
 }
 
 function PreflightBanner({
+  barRef,
   report,
   onDismiss,
   onDontShowAgain,
 }: {
+  barRef: React.Ref<HTMLDivElement>;
   report: CapabilityReport;
   onDismiss: () => void;
   onDontShowAgain: () => void;
 }) {
   return (
-    <div className="pointer-events-auto fixed inset-x-0 top-0 z-30 border-b border-amber-500/40 bg-amber-950/90 px-4 py-3 text-amber-100 shadow-lg backdrop-blur">
+    <div
+      ref={barRef}
+      style={{ top: PREFLIGHT_TOP }}
+      className="pointer-events-auto fixed inset-x-0 z-30 border-b border-amber-500/40 bg-amber-950/90 px-4 py-3 text-amber-100 shadow-lg backdrop-blur">
       <div className="mx-auto flex max-w-3xl items-start gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-sm font-semibold">
