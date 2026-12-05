@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fitInSpan, frameView, freeSpan } from './frame';
+import { fitInSpan, frameView, freeSpan, sheetToEnter } from './frame';
 
 const setModule = (m: Record<string, unknown>) => { (globalThis as { Module?: unknown }).Module = m; };
 
@@ -8,16 +8,16 @@ describe('plugin frame', () => {
     delete (globalThis as { Module?: unknown }).Module;
   });
 
-  it('fits an area in the tool\'s internal units', () => {
+  it('fits an area in the tool\'s internal units', async () => {
     const kicadCollabFitViewport = vi.fn();
     setModule({ kicadCollabFitViewport });
-    expect(frameView({ x: 10, y: 20, halfW: 5, halfH: 2.5 }, 'eeschema')).toEqual({ framed: { x: 10, y: 20, halfW: 5, halfH: 2.5 }, ids: [], missing: [] });
+    expect(await frameView({ x: 10, y: 20, halfW: 5, halfH: 2.5 }, 'eeschema')).toEqual({ framed: { x: 10, y: 20, halfW: 5, halfH: 2.5 }, ids: [], missing: [] });
     expect(kicadCollabFitViewport).toHaveBeenLastCalledWith(1e5, 2e5, 5e4, 2.5e4);
-    frameView({ x: 1, y: 2, halfW: 3, halfH: 4 }, 'pcbnew');
+    await frameView({ x: 1, y: 2, halfW: 3, halfH: 4 }, 'pcbnew');
     expect(kicadCollabFitViewport).toHaveBeenLastCalledWith(1e6, 2e6, 3e6, 4e6);
   });
 
-  it('frames parts on a sheet by reference; a pin names its part; unknown ones are missing', () => {
+  it('frames parts on a sheet by reference; a pin names its part; unknown ones are missing', async () => {
     const kicadCollabFitViewport = vi.fn();
     const boxes: Record<string, unknown> = {
       'u-c1': { x: 100e4, y: 50e4, w: 4e4, h: 10e4 },
@@ -31,9 +31,9 @@ describe('plugin frame', () => {
       ]),
       kicadItemBBox: (id: string) => JSON.stringify(boxes[id]),
     });
-    const one = frameView({ refs: ['C1.1'] }, 'eeschema');
+    const one = await frameView({ refs: ['C1.1'] }, 'eeschema');
     expect(one).toEqual({ framed: { x: 102, y: 55, halfW: 25, halfH: 25 }, ids: ['u-c1'], missing: [] });
-    const two = frameView({ refs: ['C1', 'Q1.2', 'C1.2', 'R9'] }, 'eeschema');
+    const two = await frameView({ refs: ['C1', 'Q1.2', 'C1.2', 'R9'] }, 'eeschema');
     expect(two.ids).toEqual(['u-c1', 'u-q1']);
     expect(two.missing).toEqual(['R9']);
     // 100..210 × 50..90 mm, plus the 10 mm margin.
@@ -41,20 +41,20 @@ describe('plugin frame', () => {
     expect(kicadCollabFitViewport).toHaveBeenLastCalledWith(155e4, 70e4, 65e4, 30e4);
   });
 
-  it('moves nothing when no reference is found', () => {
+  it('moves nothing when no reference is found', async () => {
     const kicadCollabFitViewport = vi.fn();
     setModule({ kicadCollabFitViewport, kicadSheetSymbols: () => '[]' });
-    expect(frameView({ refs: ['X1'] }, 'eeschema')).toEqual({ framed: null, ids: [], missing: ['X1'] });
+    expect(await frameView({ refs: ['X1'] }, 'eeschema')).toEqual({ framed: null, ids: [], missing: ['X1'] });
     expect(kicadCollabFitViewport).not.toHaveBeenCalled();
   });
 
-  it('refuses without the engine hook or in another tool', () => {
-    expect(() => frameView({ x: 0, y: 0, halfW: 1, halfH: 1 }, 'eeschema')).toThrow(/Reload/);
+  it('refuses without the engine hook or in another tool', async () => {
+    await expect(frameView({ x: 0, y: 0, halfW: 1, halfH: 1 }, 'eeschema')).rejects.toThrow(/Reload/);
     setModule({ kicadCollabFitViewport: vi.fn() });
-    expect(() => frameView({ x: 0, y: 0, halfW: 1, halfH: 1 }, 'gerbview')).toThrow(/cannot move/);
+    await expect(frameView({ x: 0, y: 0, halfW: 1, halfH: 1 }, 'gerbview')).rejects.toThrow(/cannot move/);
   });
 
-  it('the free span: a panel over the right side leaves the left part; a small or short one, all', () => {
+  it('the free span: a panel over the right side leaves the left part; a small or short one, all', async () => {
     const canvas = { x: 0, y: 50, width: 1000, height: 600 };
     expect(freeSpan(canvas, [{ x: 650, y: 60, width: 350, height: 560 }])).toEqual({ left: 0, width: 650 });
     expect(freeSpan(canvas, [{ x: 650, y: 60, width: 350, height: 100 }])).toBeNull(); // a short card
@@ -62,7 +62,7 @@ describe('plugin frame', () => {
     expect(freeSpan(canvas, [])).toBeNull();
   });
 
-  it('fits the area into the free span: centred there, the canvas shifted to match', () => {
+  it('fits the area into the free span: centred there, the canvas shifted to match', async () => {
     const canvas = { x: 0, y: 0, width: 1000, height: 600 };
     // 20 × 20 mm into a 500 px wide span on the left: 25 px/mm (height-bound 600/20 = 30).
     const fit = fitInSpan({ x: 100, y: 50, halfW: 10, halfH: 10 }, canvas, { left: 0, width: 500 });
@@ -71,5 +71,40 @@ describe('plugin frame', () => {
     // The span's middle (250 px) is 250 px left of the canvas middle: 10 mm.
     expect(fit.x).toBeCloseTo(110);
     expect(fit.y).toBe(50);
+  });
+
+  it('the sheet to enter: none when it is on screen, the first instance otherwise', () => {
+    const state = {
+      current: '/root',
+      sheets: [
+        { path: '/root', parent: '', name: 'root', file: '/p/amp.kicad_sch', page: '1', depth: 0 },
+        { path: '/root/a', parent: '/root', name: 'ch A', file: '/p/sub/channel.kicad_sch', page: '2', depth: 1 },
+        { path: '/root/b', parent: '/root', name: 'ch B', file: '/p/sub/channel.kicad_sch', page: '3', depth: 1 },
+      ],
+    };
+    expect(sheetToEnter(state, 'amp.kicad_sch')).toBeNull();
+    expect(sheetToEnter(state, 'sub/channel.kicad_sch')).toBe('/root/a');
+    expect(sheetToEnter({ ...state, current: '/root/b' }, 'sub/channel.kicad_sch')).toBeNull();
+    expect(sheetToEnter({ ...state, current: '/root/b' }, 'amp.kicad_sch')).toBe('/root');
+    expect(() => sheetToEnter(state, 'other.kicad_sch')).toThrow(/not a sheet/);
+  });
+
+  it('goes to the sheet, then frames there', async () => {
+    let current = '/root';
+    const order: string[] = [];
+    setModule({
+      kicadCollabFitViewport: vi.fn(() => order.push('fit:' + current)),
+      kicadSheetsGetTree: () => JSON.stringify({ current, sheets: [
+        { path: '/root', parent: '', name: 'root', file: '/p/amp.kicad_sch', page: '1', depth: 0 },
+        { path: '/root/a', parent: '/root', name: 'ch A', file: '/p/sub/channel.kicad_sch', page: '2', depth: 1 },
+      ] }),
+      kicadSheetsEnter: async (path: string) => { order.push('enter:' + path); current = path; return true; },
+    });
+    const r = await frameView({ x: 1, y: 2, halfW: 3, halfH: 4, file: 'sub/channel.kicad_sch' }, 'eeschema');
+    expect(r.sheet).toBe('/root/a');
+    expect(order).toEqual(['enter:/root/a', 'fit:/root/a']);
+    // On the sheet already: no switch.
+    expect((await frameView({ x: 1, y: 2, halfW: 3, halfH: 4, file: 'sub/channel.kicad_sch' }, 'eeschema')).sheet).toBeUndefined();
+    await expect(frameView({ x: 1, y: 2, halfW: 3, halfH: 4, file: 'nope.kicad_sch' }, 'eeschema')).rejects.toThrow(/not a sheet/);
   });
 });

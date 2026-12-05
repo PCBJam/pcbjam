@@ -2,10 +2,12 @@ import { parseItemBBox } from '@/overlay/targets/resolve';
 import { parseSheetSymbols } from '@/overlay/tours/declarative';
 import { readBoardStatus } from '@/overlay/board-status';
 import { glCanvasRect, type CssRect } from '@/wasm/canvas-coords';
+import { parseSheetsState, type SheetsState } from '@/components/SheetPanel';
 
 /**
  * Move the person's view for a plugin (`editor.frame`): to an area in mm, or around parts named
- * by reference (`C1`; a pin's `C1.1` frames its part). The area is fitted into the canvas
+ * by reference (`C1`; a pin's `C1.1` frames its part). With `file` (a sheet's project path), the
+ * schematic editor first goes to that sheet of the hierarchy when another one is on screen. The area is fitted into the canvas
  * (contain) by the wasm hook `kicadCollabFitViewport`, the same fit follow-user uses, into the
  * part of the canvas no floating panel covers (the AI chat's panel sits over the canvas). On a
  * sheet it is the sheet on screen. Nothing in the document changes, and a follow of a collaborator
@@ -16,6 +18,8 @@ type FrameModule = {
   kicadCollabFitViewport(cx: number, cy: number, halfW: number, halfH: number): void;
   kicadItemBBox?(uuid: string): unknown;
   kicadSheetSymbols?(): unknown;
+  kicadSheetsGetTree?(): string;
+  kicadSheetsEnter?(path: string): boolean | Promise<boolean>;
 };
 
 /** Internal units per mm: eeschema's schIUScale, pcbnew's pcbIUScale. */
@@ -25,8 +29,8 @@ const MARGIN_MM: Record<string, number> = { eeschema: 10, pcbnew: 3 };
 const MIN_HALF_MM: Record<string, number> = { eeschema: 25, pcbnew: 6 };
 
 export type FrameArea = { x: number; y: number; halfW: number; halfH: number };
-export type FrameRequest = Partial<FrameArea> & { refs?: string[] };
-export type FrameResult = { framed: FrameArea | null; ids: string[]; missing: string[] };
+export type FrameRequest = Partial<FrameArea> & { refs?: string[]; file?: string };
+export type FrameResult = { framed: FrameArea | null; ids: string[]; missing: string[]; sheet?: string };
 
 const frameModule = (): FrameModule | null => {
   const mod = (globalThis as { Module?: Partial<FrameModule> }).Module;
@@ -111,11 +115,45 @@ function fitArea(area: FrameArea): FrameArea {
   return span ? fitInSpan(area, canvas, span) : area;
 }
 
-export function frameView(request: FrameRequest, tool: string): FrameResult {
+/** Does a sheet's MEMFS path name this project file (`sub/amp.kicad_sch`)? */
+const sameFile = (memfs: string, file: string) => memfs === file || memfs.endsWith('/' + file.replace(/^\/+/, ''));
+
+/**
+ * The sheet instance to show for `file`: null when one of its instances is on screen already;
+ * the first instance in the hierarchy otherwise. Throws when the hierarchy has no such sheet.
+ */
+export function sheetToEnter(state: SheetsState, file: string): string | null {
+  const current = state.sheets.find((s) => s.path === state.current);
+  if (current && sameFile(current.file, file)) return null;
+  const target = state.sheets.find((s) => sameFile(s.file, file));
+  if (!target) throw new Error(`${file} is not a sheet of this schematic`);
+  return target.path;
+}
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Go to `file`'s sheet when another one is on screen; the sheet path entered, or undefined. */
+async function showSheet(mod: FrameModule, file: string): Promise<string | undefined> {
+  if (!mod.kicadSheetsGetTree || !mod.kicadSheetsEnter) throw new Error('This editor build cannot change sheets. Reload PCBJam.');
+  const state = parseSheetsState(mod.kicadSheetsGetTree() || 'null');
+  if (!state) throw new Error('The editor is not ready');
+  const path = sheetToEnter(state, file);
+  if (path === null) return undefined;
+  if ((await mod.kicadSheetsEnter(path)) === false) throw new Error('The editor could not change the sheet');
+  // The switch lands once the hierarchy says this sheet is current.
+  for (let i = 0; i < 60; i++) {
+    if (parseSheetsState(mod.kicadSheetsGetTree() || 'null')?.current === path) return path;
+    await pause(50);
+  }
+  throw new Error('The editor could not change the sheet');
+}
+
+export async function frameView(request: FrameRequest, tool: string): Promise<FrameResult> {
   const perMm = IU_PER_MM[tool];
   if (!perMm) throw new Error('This editor cannot move its view');
   const mod = frameModule();
   if (!mod) throw new Error('This editor build cannot move its view. Reload PCBJam.');
+  const sheet = tool === 'eeschema' && request.file ? await showSheet(mod, request.file) : undefined;
   let area: FrameArea | null;
   const ids: string[] = [], missing: string[] = [];
   if (request.refs?.length) {
@@ -134,5 +172,5 @@ export function frameView(request: FrameRequest, tool: string): FrameResult {
     const fit = fitArea(area);
     mod.kicadCollabFitViewport(fit.x * perMm, fit.y * perMm, fit.halfW * perMm, fit.halfH * perMm);
   }
-  return { framed: area, ids, missing };
+  return { framed: area, ids, missing, ...(sheet ? { sheet } : {}) };
 }
