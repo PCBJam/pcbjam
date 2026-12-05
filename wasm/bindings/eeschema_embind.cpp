@@ -3975,6 +3975,51 @@ std::string schSheetsGetTree()
     return sheetsStateJson( fr ).dump();
 }
 
+// Every reference of the hierarchy (AI chat, pcbjam-private issues #61/#67): each placed
+// symbol in each sheet INSTANCE as [{"ref","uuid","path","file"}]: the reference as that
+// instance shows it (a repeated sheet's copies have their own), the symbol's uuid, the
+// instance's KIID path (kicadSheetsEnter's key) and its file. Power symbols (#PWR…) and
+// unannotated ones are left out. Page-number order, like kicadSheetsGetTree. A pure read.
+std::string schSheetsRefs()
+{
+    json out = json::array();
+
+    SCH_EDIT_FRAME* fr = schFrame();
+
+    if( !fr )
+        return out.dump();
+
+    SCH_SHEET_LIST list = fr->Schematic().Hierarchy();
+    list.SortByPageNumbers( /* aUpdateVirtualPageNums */ false );
+
+    for( const SCH_SHEET_PATH& path : list )
+    {
+        SCH_SCREEN* screen = path.LastScreen();
+
+        if( !screen )
+            continue;
+
+        const std::string sheet = toUtf8( path.PathAsString() );
+        const std::string file = toUtf8( screen->GetFileName() );
+
+        for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            auto*    sym = static_cast<SCH_SYMBOL*>( item );
+            wxString ref = sym->GetRef( &path );
+
+            if( ref.IsEmpty() || ref.StartsWith( wxT( "#" ) ) || ref.EndsWith( wxT( "?" ) ) )
+                continue;
+
+            out.push_back( { { "ref", toUtf8( ref ) },
+                             { "uuid", toUtf8( sym->m_Uuid.AsString() ) },
+                             { "path", sheet },
+                             { "file", file } } );
+        }
+    }
+
+    return out.dump();
+}
+
 // Navigate to the sheet instance whose KIID path is aPath (as reported by
 // kicadSheetsGetTree). Validated synchronously against the live hierarchy; the
 // switch itself runs on the coroutine through the navigate tool's changeSheet
@@ -4260,6 +4305,8 @@ EMSCRIPTEN_BINDINGS(eeschema) {
     // Sheet navigator bridge (sheet-panel): hierarchy tree + navigate.
     function("kicadSheetsGetTree", &schSheetsGetTree);
     function("kicadSheetsEnter", &schSheetsEnter);
+    // Every reference of the hierarchy, per sheet instance (AI chat part links).
+    function("kicadSheetsRefs", &schSheetsRefs);
     // libs 0031: open a part's team-library copy (tool-unique name, merged-image safe).
     function("kicadSymbolEditorOpenCopy", &symbolEditorOpenCopy);
     // Live simulation: the hierarchy's symbols, fields and pin nets (tool-unique name,

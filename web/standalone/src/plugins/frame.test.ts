@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fitInSpan, frameView, freeSpan, sheetToEnter } from './frame';
+import { fitInSpan, frameView, freeSpan, planRefs, sheetToEnter } from './frame';
 
 const setModule = (m: Record<string, unknown>) => { (globalThis as { Module?: unknown }).Module = m; };
 
@@ -106,5 +106,41 @@ describe('plugin frame', () => {
     // On the sheet already: no switch.
     expect((await frameView({ x: 1, y: 2, halfW: 3, halfH: 4, file: 'sub/channel.kicad_sch' }, 'eeschema')).sheet).toBeUndefined();
     await expect(frameView({ x: 1, y: 2, halfW: 3, halfH: 4, file: 'nope.kicad_sch' }, 'eeschema')).rejects.toThrow(/not a sheet/);
+  });
+
+  const rows = [
+    { ref: 'R1', uuid: 'u-r1', path: '/root', file: '/p/amp.kicad_sch' },
+    { ref: 'R20', uuid: 'u-r', path: '/root/a', file: '/p/sub/channel.kicad_sch' },
+    { ref: 'R120', uuid: 'u-r', path: '/root/b', file: '/p/sub/channel.kicad_sch' },
+    { ref: 'U1', uuid: 'u-u1a', path: '/root/a', file: '/p/sub/channel.kicad_sch' },
+    { ref: 'U1', uuid: 'u-u1b', path: '/root/a', file: '/p/sub/channel.kicad_sch' },
+  ];
+
+  it('plans references in the hierarchy: the sheet on screen first, else the first one found', () => {
+    expect(planRefs(rows, ['R1.2'], '/root')).toEqual({ sheet: '/root', ids: ['u-r1'], missing: [] });
+    // A repeated sheet's copy by its own reference.
+    expect(planRefs(rows, ['R120'], '/root')).toEqual({ sheet: '/root/b', ids: ['u-r'], missing: [] });
+    // Both units of U1; U1A (a unit) finds U1; R1 is on another sheet, R7 nowhere.
+    expect(planRefs(rows, ['U1A', 'R1', 'R7'], '/root/a')).toEqual({ sheet: '/root/a', ids: ['u-u1a', 'u-u1b'], missing: ['R1', 'R7'] });
+    expect(planRefs(rows, ['R7'], '/root')).toEqual({ sheet: null, ids: [], missing: ['R7'] });
+  });
+
+  it('frames a reference on another sheet: goes there first', async () => {
+    let current = '/root';
+    const order: string[] = [];
+    setModule({
+      kicadCollabFitViewport: vi.fn(() => order.push('fit:' + current)),
+      kicadSheetsGetTree: () => JSON.stringify({ current, sheets: [
+        { path: '/root', parent: '', name: 'root', file: '/p/amp.kicad_sch', page: '1', depth: 0 },
+        { path: '/root/a', parent: '/root', name: 'ch A', file: '/p/sub/channel.kicad_sch', page: '2', depth: 1 },
+        { path: '/root/b', parent: '/root', name: 'ch B', file: '/p/sub/channel.kicad_sch', page: '3', depth: 1 },
+      ] }),
+      kicadSheetsEnter: async (path: string) => { order.push('enter:' + path); current = path; return true; },
+      kicadSheetsRefs: () => JSON.stringify(rows),
+      kicadItemBBox: () => JSON.stringify({ x: 100e4, y: 50e4, w: 4e4, h: 10e4 }),
+    });
+    const r = await frameView({ refs: ['R120.1'] }, 'eeschema');
+    expect(r).toMatchObject({ ids: ['u-r'], missing: [], sheet: '/root/b' });
+    expect(order).toEqual(['enter:/root/b', 'fit:/root/b']);
   });
 });

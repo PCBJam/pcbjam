@@ -6,8 +6,11 @@ import { parseSheetsState, type SheetsState } from '@/components/SheetPanel';
 
 /**
  * Move the person's view for a plugin (`editor.frame`): to an area in mm, or around parts named
- * by reference (`C1`; a pin's `C1.1` frames its part). With `file` (a sheet's project path), the
- * schematic editor first goes to that sheet of the hierarchy when another one is on screen. The area is fitted into the canvas
+ * by reference (`C1`; a pin's `C1.1` frames its part). On a schematic a reference is looked up in
+ * the whole hierarchy (`kicadSheetsRefs`): the editor goes to the sheet instance that has it (an
+ * annotated hierarchy has each reference once; a repeated sheet's copies have their own). With
+ * `file` (a sheet's project path) it goes to that sheet first, for an area, or for references
+ * on that sheet only. The area is fitted into the canvas
  * (contain) by the wasm hook `kicadCollabFitViewport`, the same fit follow-user uses, into the
  * part of the canvas no floating panel covers (the AI chat's panel sits over the canvas). On a
  * sheet it is the sheet on screen. Nothing in the document changes, and a follow of a collaborator
@@ -20,6 +23,7 @@ type FrameModule = {
   kicadSheetSymbols?(): unknown;
   kicadSheetsGetTree?(): string;
   kicadSheetsEnter?(path: string): boolean | Promise<boolean>;
+  kicadSheetsRefs?(): string;
 };
 
 /** Internal units per mm: eeschema's schIUScale, pcbnew's pcbIUScale. */
@@ -39,6 +43,50 @@ const frameModule = (): FrameModule | null => {
 
 /** A pin's `C1.1` names its part; `C1` itself. */
 const partOf = (ref: string) => ref.replace(/\.[^.]+$/, '');
+
+/** A placed symbol of the hierarchy: its reference in one sheet instance (`path`), and that sheet's file. */
+export type RefRow = { ref: string; uuid: string; path: string; file: string };
+
+export function parseRefRows(raw: unknown): RefRow[] | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const rows = JSON.parse(raw) as unknown;
+    if (!Array.isArray(rows)) return null;
+    return rows.filter((r): r is RefRow => !!r && typeof r.ref === 'string' && typeof r.uuid === 'string' && typeof r.path === 'string' && typeof r.file === 'string');
+  } catch {
+    return null;
+  }
+}
+
+/** Every reference of the open schematic's hierarchy; null where the engine cannot list them. */
+export function hierarchyRefs(): RefRow[] | null {
+  const mod = (globalThis as { Module?: Partial<FrameModule> }).Module;
+  return typeof mod?.kicadSheetsRefs === 'function' ? parseRefRows(mod.kicadSheetsRefs()) : null;
+}
+
+/**
+ * Where to frame references in the hierarchy: the sheet on screen when one of them is there, else
+ * the sheet instance of the first one found; the symbols of the asked parts on that sheet, and the
+ * references not framed (unknown, or on another sheet). `U1A` (a unit) finds `U1`.
+ */
+export function planRefs(rows: RefRow[], refs: string[], current: string): { sheet: string | null; ids: string[]; missing: string[] } {
+  const rowsOf = (token: string) => {
+    const part = partOf(token);
+    const hit = rows.filter((r) => r.ref === part);
+    return hit.length || !/[A-Z]$/.test(part) ? hit : rows.filter((r) => r.ref === part.slice(0, -1));
+  };
+  const found = refs.map((token) => ({ token, rows: rowsOf(token) }));
+  const sheet = found.some((f) => f.rows.some((r) => r.path === current))
+    ? current
+    : (found.find((f) => f.rows.length)?.rows[0]?.path ?? null);
+  const ids: string[] = [], missing: string[] = [];
+  for (const f of found) {
+    const here = f.rows.filter((r) => r.path === sheet);
+    if (!here.length) missing.push(f.token);
+    for (const r of here) if (!ids.includes(r.uuid)) ids.push(r.uuid);
+  }
+  return { sheet, ids, missing };
+}
 
 /** Reference → item uuid on the shown sheet or the open board. */
 function refIndex(mod: FrameModule, tool: string): Map<string, string> {
@@ -132,17 +180,26 @@ export function sheetToEnter(state: SheetsState, file: string): string | null {
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Go to `file`'s sheet when another one is on screen; the sheet path entered, or undefined. */
-async function showSheet(mod: FrameModule, file: string): Promise<string | undefined> {
+function sheetsState(mod: FrameModule): SheetsState {
   if (!mod.kicadSheetsGetTree || !mod.kicadSheetsEnter) throw new Error('This editor build cannot change sheets. Reload PCBJam.');
   const state = parseSheetsState(mod.kicadSheetsGetTree() || 'null');
   if (!state) throw new Error('The editor is not ready');
-  const path = sheetToEnter(state, file);
+  return state;
+}
+
+/** Go to `file`'s sheet when another one is on screen; the sheet path entered, or undefined. */
+async function showSheet(mod: FrameModule, file: string): Promise<string | undefined> {
+  const path = sheetToEnter(sheetsState(mod), file);
   if (path === null) return undefined;
-  if ((await mod.kicadSheetsEnter(path)) === false) throw new Error('The editor could not change the sheet');
+  return enterSheet(mod, path);
+}
+
+/** Enter a sheet instance and wait until the hierarchy says it is current. */
+async function enterSheet(mod: FrameModule, path: string): Promise<string> {
+  if ((await mod.kicadSheetsEnter!(path)) === false) throw new Error('The editor could not change the sheet');
   // The switch lands once the hierarchy says this sheet is current.
   for (let i = 0; i < 60; i++) {
-    if (parseSheetsState(mod.kicadSheetsGetTree() || 'null')?.current === path) return path;
+    if (parseSheetsState(mod.kicadSheetsGetTree!() || 'null')?.current === path) return path;
     await pause(50);
   }
   throw new Error('The editor could not change the sheet');
@@ -153,10 +210,19 @@ export async function frameView(request: FrameRequest, tool: string): Promise<Fr
   if (!perMm) throw new Error('This editor cannot move its view');
   const mod = frameModule();
   if (!mod) throw new Error('This editor build cannot move its view. Reload PCBJam.');
-  const sheet = tool === 'eeschema' && request.file ? await showSheet(mod, request.file) : undefined;
+  let sheet = tool === 'eeschema' && request.file ? await showSheet(mod, request.file) : undefined;
   let area: FrameArea | null;
   const ids: string[] = [], missing: string[] = [];
-  if (request.refs?.length) {
+  // The whole hierarchy, unless `file` named the sheet (older engines: the sheet on screen).
+  const rows = request.refs?.length && tool === 'eeschema' && !request.file ? hierarchyRefs() : null;
+  if (request.refs?.length && rows) {
+    const current = sheetsState(mod).current;
+    const plan = planRefs(rows, request.refs, current);
+    if (plan.sheet && plan.sheet !== current) sheet = await enterSheet(mod, plan.sheet);
+    ids.push(...plan.ids);
+    missing.push(...plan.missing);
+    area = areaAround(mod, ids, tool, perMm);
+  } else if (request.refs?.length) {
     const index = refIndex(mod, tool);
     for (const ref of request.refs) {
       const id = index.get(partOf(ref));

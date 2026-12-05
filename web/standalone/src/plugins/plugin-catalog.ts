@@ -124,7 +124,7 @@ export interface PackageHost {
       /** Guided tours + pointers (overlay-system 0003). */
       tours?: PluginTourAdapter;
       /** The shown schematic sheet (overlay-system 0003). */
-      sheet?: { symbols(): unknown[]; connectivity(): unknown[] };
+      sheet?: { symbols(): unknown[]; connectivity(): unknown[]; references?(): unknown[] };
     }
   ): Promise<{ dispose(): void; updateContext?(next: { documents?: unknown }): Promise<void>; emit?(name: string, data: unknown): void }>;
 }

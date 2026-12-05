@@ -26,7 +26,7 @@ import { approvalOrder } from '@pcbjam/shared';
 import { updatePcb } from './update-pcb';
 import { pickPoint } from './pick-point';
 import { clearHighlight, highlight } from './highlight';
-import { frameView } from './frame';
+import { frameView, hierarchyRefs } from './frame';
 import { directPermissions } from '@pcbjam/plugin-platform/network-contract.mjs';
 import { KICAD_VERSION_DIR } from '@/wasm/constants';
 import { useTrustedPrompt } from '@/overlay/trusted-prompts';
@@ -233,7 +233,14 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
             onTourStart: () => setCollapseSignal(n => n + 1),
             onTourEnd: () => { if (panelHiddenRef.current && !abort.signal.aborted && viewRef.current?.kind === 'plugin') onViewChange(null); } }),
           // The shown schematic sheet, on engines that have the reads.
-          sheet: (persistent || tool === 'eeschema') && typeof (window as unknown as { Module?: { kicadSheetNets?: unknown } }).Module?.kicadSheetNets === 'function' ? pluginSheetAdapter() : undefined,
+          sheet: (persistent || tool === 'eeschema') && typeof (window as unknown as { Module?: { kicadSheetNets?: unknown } }).Module?.kicadSheetNets === 'function' ? {
+            ...pluginSheetAdapter(),
+            // The hierarchy's references, each sheet named by its project file (MEMFS paths end with it).
+            ...(hierarchyRefs() ? { references: () => (hierarchyRefs() ?? []).map(({ ref, uuid, path, file }) => {
+              const named = (projectFilesRef.current ?? []).map(f => f.path).filter(p => file === p || file.endsWith('/' + p)).sort((a, b) => b.length - a.length)[0];
+              return { ref, uuid, sheet: path, file: named ?? file.split('/').pop() ?? file };
+            }) } : {}),
+          } : undefined,
           // Parts the plugin ships (overlay-system 0003): confirmed, then saved into plugin_<id> only.
           savePart: pluginPartSaver({
             pluginId: active.manifest.id,
