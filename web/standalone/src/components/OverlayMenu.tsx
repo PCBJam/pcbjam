@@ -338,8 +338,10 @@ export function OverlayMenu({
       {open && (
         <div
           data-testid="overlay-menu-panel"
-          // A mouse on another row of the panel closes an open child menu (as in a menu bar).
-          onPointerOver={(e) => {
+          // A mouse on another row of the panel closes an open child menu (as in a menu bar). A
+          // move, not an over: rows that shift under a still mouse (the plugin list arriving)
+          // fire pointerover and closed the menu the person had just opened.
+          onPointerMove={(e) => {
             if (!sub || e.pointerType !== "mouse") return;
             const t = e.target as Element;
             if (t.closest("button, a, [role=button]") && !t.closest("[data-overlay-sub]")) setSub(null);
