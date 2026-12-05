@@ -13,9 +13,11 @@
 
 #ifdef __EMSCRIPTEN__
 
+#include <core/utf8.h>
 #include <font/text_attributes.h>
 #include <gal/color4d.h>
 #include <gal/graphics_abstraction_layer.h>
+#include <gal/webgl/gl_resources.h>
 #include <geometry/eda_angle.h>
 #include <geometry/shape_line_chain.h>
 #include <geometry/shape_poly_set.h>
@@ -286,11 +288,34 @@ inline KIGFX::COLOR4D peerColor( const STYLE& aStyle, const std::string& aName,
     return aProvided;
 }
 
-// Rough bitmap-font advance (the GAL stroke/bitmap glyphs are ~0.75 em wide) —
-// good enough to size label chips and right-align labels for the tuner.
+// The width BitmapText draws `aText` at glyph height `aGlyphH`: the same
+// advances and scale as WEBGL_GAL::BitmapText / computeBitmapTextSize, so a
+// chip fits its text. Counted per code point; '-', '_' and glyphs the font
+// lacks advance like '(' there too. (The old 0.75 em per BYTE guess cut
+// ASCII names short and padded accented ones.)
 inline double textWidth( const std::string& aText, double aGlyphH )
 {
-    return aText.size() * aGlyphH * 0.75;
+    using namespace KIGFX::BUILTIN_FONT;
+
+    const FONT_GLYPH_TYPE* fallback = LookupGlyph( '(' );
+
+    if( !fallback || !( fallback->maxy > fallback->miny ) )
+        return aText.size() * aGlyphH * 0.75;
+
+    double advance = 0;
+    UTF8   text( aText.c_str() );
+
+    for( UTF8::uni_iter it = text.ubegin(), end = text.uend(); it < end; ++it )
+    {
+        const FONT_GLYPH_TYPE* glyph = LookupGlyph( *it );
+
+        if( !glyph || *it == '-' || *it == '_' )
+            glyph = fallback;
+
+        advance += glyph->advance;
+    }
+
+    return advance * 1.4 * aGlyphH / ( fallback->maxy - fallback->miny );
 }
 
 // Legible text color for a chip background: near-black on light colors,
@@ -502,6 +527,12 @@ inline void drawTag( KIGFX::VIEW_OVERLAY* aChipOv, KIGFX::VIEW_OVERLAY* aTextOv,
                          VECTOR2I( KiROUND( aAt.x + iconW ), KiROUND( aAt.y ) ), ANGLE_0 );
 }
 
+/** The tags one peer has drawn this pass. A tag that would overlap one of
+ *  them is left out: a peer selecting a column of labels gets one readable tag
+ *  for the cluster, not a pile of tags a few pixels apart that smear into a
+ *  bar when zoomed out (the tag keeps its screen size). */
+using TAG_RECTS = std::vector<BOX2D>;
+
 /** Name tag next to (or inside) a box, per the label placement knobs. `px` is
  *  world-units-per-screen-pixel. The chip rect goes to the CHIPS overlay
  *  (above selection fills, below text), the text to the TEXT overlay (nearest
@@ -509,7 +540,8 @@ inline void drawTag( KIGFX::VIEW_OVERLAY* aChipOv, KIGFX::VIEW_OVERLAY* aTextOv,
  *  renders solid regardless of what selection geometry it overlaps. */
 inline void drawLabel( KIGFX::VIEW_OVERLAY* aChipOv, KIGFX::VIEW_OVERLAY* aTextOv,
                        const BOX2I& aBox, const std::string& aText,
-                       const KIGFX::COLOR4D& aColor, double aPx, const STYLE& aS )
+                       const KIGFX::COLOR4D& aColor, double aPx, const STYLE& aS,
+                       TAG_RECTS* aTaken = nullptr )
 {
     if( !aS.labelShow || aText.empty() )
         return;
@@ -532,6 +564,21 @@ inline void drawLabel( KIGFX::VIEW_OVERLAY* aChipOv, KIGFX::VIEW_OVERLAY* aTextO
     else
         y = aS.labelInside ? aBox.GetEnd().y - off - h : aBox.GetEnd().y + off;
 
+    if( aTaken )
+    {
+        // The chip's own padding plus a pixel, so tags that only touch count too.
+        double pad = 4 * aPx;
+        BOX2D  rect( VECTOR2D( x - pad, y - pad ), VECTOR2D( w + 2 * pad, h + 2 * pad ) );
+
+        for( const BOX2D& taken : *aTaken )
+        {
+            if( taken.Intersects( rect ) )
+                return;
+        }
+
+        aTaken->push_back( rect );
+    }
+
     drawTag( aChipOv, aTextOv, VECTOR2D( x, y ), h, aText, aS.labelChip, aColor,
              chipTextColor( aColor ), aPx, aS );
 }
@@ -544,7 +591,8 @@ inline void drawLabel( KIGFX::VIEW_OVERLAY* aChipOv, KIGFX::VIEW_OVERLAY* aTextO
 inline void drawSelectionBox( KIGFX::VIEW_OVERLAY* aOv, KIGFX::VIEW_OVERLAY* aChipOv,
                               KIGFX::VIEW_OVERLAY* aTextOv, BOX2I aBox,
                               const std::string& aName, const KIGFX::COLOR4D& aColor, double aPx,
-                              const STYLE& aS, const SHAPE_POLY_SET* aOutline = nullptr )
+                              const STYLE& aS, const SHAPE_POLY_SET* aOutline = nullptr,
+                              TAG_RECTS* aTaken = nullptr )
 {
     if( aS.selShape == 5 && aOutline && aOutline->OutlineCount() > 0 )
     {
@@ -580,7 +628,7 @@ inline void drawSelectionBox( KIGFX::VIEW_OVERLAY* aOv, KIGFX::VIEW_OVERLAY* aCh
 
         BOX2I labelBox = aOutline->BBox();
         labelBox.Inflate( KiROUND( aS.selPaddingPx * aPx ) );
-        drawLabel( aChipOv, aTextOv, labelBox, aName, aColor, aPx, aS );
+        drawLabel( aChipOv, aTextOv, labelBox, aName, aColor, aPx, aS, aTaken );
         return;
     }
 
@@ -618,7 +666,7 @@ inline void drawSelectionBox( KIGFX::VIEW_OVERLAY* aOv, KIGFX::VIEW_OVERLAY* aCh
         else
             strokeDashed( aOv, { tl, tr, br, bl }, true, aS.selDashPx * aPx, aS.selGapPx * aPx );
 
-        drawLabel( aChipOv, aTextOv, aBox, aName, aColor, aPx, aS );
+        drawLabel( aChipOv, aTextOv, aBox, aName, aColor, aPx, aS, aTaken );
         return;
     }
 
@@ -682,7 +730,7 @@ inline void drawSelectionBox( KIGFX::VIEW_OVERLAY* aOv, KIGFX::VIEW_OVERLAY* aCh
     }
     }
 
-    drawLabel( aChipOv, aTextOv, aBox, aName, aColor, aPx, aS );
+    drawLabel( aChipOv, aTextOv, aBox, aName, aColor, aPx, aS, aTaken );
 }
 
 /** Remote cursor (+ name label) in the chosen shape. The cursor glyph paints

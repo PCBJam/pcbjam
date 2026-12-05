@@ -2250,6 +2250,7 @@ pcbjam_presence::CORE& presenceCore()
         {
             PCB_EDIT_FRAME* fr    = static_cast<PCB_EDIT_FRAME*>( aFrame );
             BOARD*          board = fr->GetBoard();
+            pcbjam_presence::TAG_RECTS tags;   // one tag per cluster of items
 
             // Draw ONE item's selection box under the given style. Exact-geometry
             // outline (style shape 5): footprints hug their bounding hull,
@@ -2291,7 +2292,7 @@ pcbjam_presence::CORE& presenceCore()
                 pcbjam_presence::drawSelectionBox( aCore.overlay.get(), aCore.chipOverlay.get(),
                                                    aCore.textOverlay.get(),
                                                    item->ViewBBox(), name, itemColor, px,
-                                                   style, &outline );
+                                                   style, &outline, &tags );
             };
 
             // Reviewer (commenter) peers draw with the dashed/softer reviewer

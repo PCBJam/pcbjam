@@ -1,4 +1,5 @@
 import type { Page } from "@playwright/test";
+import { PNG } from "pngjs";
 import { settledShot } from "../e2e/utils/element-tracker";
 import { test, expect } from "./fixtures";
 
@@ -39,6 +40,7 @@ type Mod = {
   kicadCollabSetRemote(j: string): void;
   kicadCollabSetStyle(j: string): void;
   kicadCollabGetViewport(): string;
+  kicadCollabFitViewport(cx: number, cy: number, halfW: number, halfH: number): void;
   kicadCollabGetSelection(): string;
   kicadCollabTestGetCrossMapped(): string;
   kicadCollabTestSelectFirst(): string;
@@ -78,7 +80,7 @@ async function galPanel(page: Page) {
   return page.locator(`#${glId}`);
 }
 
-async function bootAndOpen(page: Page): Promise<void> {
+async function bootAndOpen(page: Page, sch: string = SAMPLE_SCH): Promise<void> {
   await page.goto("/kicad/eeschema.html");
   await expect(page.locator("#canvas")).toBeVisible({ timeout: 90000 });
   await page.waitForFunction(() => !!window.wxElementRegistry, null, { timeout: 90000 });
@@ -117,7 +119,7 @@ async function bootAndOpen(page: Page): Promise<void> {
       w.FS.writeFile(p, content);
       w.Module.kicadOpenFile(p);
     },
-    { content: SAMPLE_SCH },
+    { content: sch },
   );
 
   await expect
@@ -589,6 +591,82 @@ test("viewport export returns a sane world↔screen transform", async ({ page, t
   expect(vp.cx).toBeLessThan(400e4);
   expect(vp.cy).toBeGreaterThan(0);
   expect(vp.cy).toBeLessThan(400e4);
+
+  expect(hasAbort(testLogger)).toBe(false);
+});
+
+// A peer selecting a column of labels got one name tag per
+// label. Tags keep their screen size, so zoomed out they landed a few pixels
+// apart and smeared into one block (each glyph a vertical bar). A tag that
+// would overlap one the same peer already drew is now left out.
+const LABEL_IDS = Array.from({ length: 12 }, (_, i) => `33333333-0000-0000-0000-${String(i + 1).padStart(12, "0")}`);
+const LABELS_SCH = `(kicad_sch
+\t(version 20260306)
+\t(generator "eeschema")
+\t(generator_version "9.0")
+\t(uuid "11111111-1111-1111-1111-111111111111")
+\t(paper "A4")
+\t(lib_symbols)
+${LABEL_IDS.map((id, i) => `\t(label "D${i + 2}" (at 100 ${(60 + i * 2.54).toFixed(2)} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "${id}"))`).join("\n")}
+\t(sheet_instances (path "/" (page "1")))
+)
+`;
+
+/** Bands of consecutive panel rows holding a pure-green pixel, as [top, height]. */
+function greenBands(png: Buffer): Array<[number, number]> {
+  const img = PNG.sync.read(png);
+  const bands: Array<[number, number]> = [];
+  let start = -1;
+  for (let y = 0; y <= img.height; y++) {
+    let green = false;
+    for (let x = 0; y < img.height && x < img.width && !green; x++) {
+      const i = (y * img.width + x) * 4;
+      green = img.data[i] < 40 && img.data[i + 1] > 215 && img.data[i + 2] < 40;
+    }
+    if (green && start < 0) start = y;
+    if (!green && start >= 0) {
+      bands.push([start, y - start]);
+      start = -1;
+    }
+  }
+  return bands;
+}
+
+test("a peer selecting a column of labels gets readable tags, not a pile", async ({
+  page,
+  testLogger,
+}) => {
+  await bootAndOpen(page, LABELS_SCH);
+  const canvas = await galPanel(page);
+
+  await page.evaluate(
+    ({ ids }) => {
+      const w = window as unknown as PresenceWindow;
+      // Boxes invisible, chips solid green: only the name tags paint green.
+      w.Module.kicadCollabSetStyle(
+        JSON.stringify({ selStrokeAlpha: 0, selFillAlpha: 0, chipBgAlpha: 1, labelSizePx: 12 }),
+      );
+      // ~2.4 px/mm on a ~1000 px panel: the labels sit ~6 px apart, less than a tag.
+      w.Module.kicadCollabFitViewport(100e4, 75e4, 210e4, 150e4);
+      w.Module.kicadCollabSetRemote(
+        JSON.stringify({ peers: [{ id: "agent", name: "Blinky-328 · for a person", color: "#00ff00", selection: ids }] }),
+      );
+    },
+    { ids: LABEL_IDS },
+  );
+
+  let bands: Array<[number, number]> = [];
+  await expect
+    .poll(async () => (bands = greenBands(await canvas.screenshot())).length, {
+      message: "name tags drawn",
+      timeout: 15000,
+      intervals: [500],
+    })
+    .toBeGreaterThan(0);
+  // A chip is 12 px of text plus 2 px padding each side; allow a few px of
+  // antialiasing. Twelve stacked tags would make one band of ~80 px.
+  for (const [, height] of bands) expect(height).toBeLessThanOrEqual(22);
+  expect(bands.length).toBeLessThan(LABEL_IDS.length);
 
   expect(hasAbort(testLogger)).toBe(false);
 });

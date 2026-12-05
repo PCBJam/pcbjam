@@ -1642,6 +1642,7 @@ pcbjam_presence::CORE& presenceCore()
                                                  : aCore.style;
             const std::string label = pcbjam_presence::peerLabel( aCore.style, peer.name,
                                                                   peer.reviewer );
+            pcbjam_presence::TAG_RECTS tags;   // one tag per cluster of items
 
             for( const KIID& id : peer.selection )
             {
@@ -1653,7 +1654,8 @@ pcbjam_presence::CORE& presenceCore()
 
                 pcbjam_presence::drawSelectionBox( aCore.overlay.get(), aCore.chipOverlay.get(),
                                                    aCore.textOverlay.get(),
-                                                   item->ViewBBox(), label, color, px, base );
+                                                   item->ViewBBox(), label, color, px, base,
+                                                   nullptr, &tags );
             }
 
             // Cross-app ghosts (0006) — see resolveXsel for the sheet gating.
@@ -1666,7 +1668,7 @@ pcbjam_presence::CORE& presenceCore()
                     pcbjam_presence::drawSelectionBox( aCore.overlay.get(), aCore.chipOverlay.get(),
                                                        aCore.textOverlay.get(),
                                                        item->ViewBBox(), label, color, px,
-                                                       ghost );
+                                                       ghost, nullptr, &tags );
                 }
             }
         };
