@@ -1,3 +1,4 @@
+import { PNG } from 'pngjs';
 import { test, expect, type Page } from './fixtures';
 import { stableShot } from '../e2e/utils/element-tracker';
 import { editorAction, loadInEditor, openEcc83WithFootprintEditor } from './utils/fpedit-lib';
@@ -102,6 +103,56 @@ test.describe('Footprint Properties: field layer', () => {
                     return r.height > 0 && r.x >= left && r.right <= right + 1 && r.y >= top && r.bottom <= bottom + 1;
                 });
             }), { message: 'scrollbar thumb inside the open layer list', timeout: 10000 }).toBe(true);
+        });
+    });
+
+    test.describe('in a narrow window', () => {
+        test.use({ viewport: { width: 860, height: 640 } });
+
+        // The Layer column runs past the grid's visible edge here. The cell
+        // editor (as wide as the column) must stop at the grid edge: a DC
+        // clipping region used to replace the window's own clip instead of
+        // narrowing it (wx build/wasm/wx.js resetClip), so the editor painted
+        // out to the dialog edge. Its list must stay inside the window: popups
+        // are kept on the display like a window manager does (wx
+        // src/wasm/popupwin.cpp).
+        test('the layer editor stays inside the grid and its list inside the window', async ({ page, testLogger }) => {
+            await openEcc83WithFootprintEditor(page, testLogger, { [FP]: BODY });
+            await loadInEditor(page, FP);
+            await editorAction(page, 'pcbnew.ModuleEditor.footprintProperties');
+
+            let cells: Cell[] = [];
+            await expect.poll(async () => (cells = await layerCells(page)).map((c) => c.label)[0],
+                { message: 'Fields grid', timeout: 30000 }).toBe('F.Silkscreen');
+
+            const geom = () => page.evaluate(() => {
+                const all = (window as any).wxElementRegistry.findAll({}).filter((e: any) => e.visible);
+                const r = (e: any) => e && { l: e.centerX - e.width / 2, r: e.centerX + e.width / 2, t: e.centerY - e.height / 2, b: e.centerY + e.height / 2 };
+                return {
+                    grid: r(all.find((e: any) => e.typeName === 'wxGrid')),
+                    dialog: r(all.find((e: any) => e.typeName === 'wxDialog')),
+                    popup: r(all.find((e: any) => e.typeName === 'wxPopupTransientWindow' && e.height > 0)),
+                };
+            });
+            const before = await geom();
+            expect(cells[0].x, 'the Layer cell starts inside the grid').toBeLessThan(before.grid!.r);
+
+            await page.mouse.click(Math.min(cells[0].x, before.grid!.r - 10), cells[0].y);
+            await expect.poll(() => popupShown(page), { message: 'layer list open', timeout: 10000 }).toBe(true);
+            const g = await geom();
+            expect(g.popup!.l, 'list inside the window (left)').toBeGreaterThanOrEqual(0);
+            expect(g.popup!.r, 'list inside the window (right)').toBeLessThanOrEqual(860);
+
+            // Between the grid edge and the dialog edge, on the editor's row,
+            // nothing of the (white) editor may show.
+            const x0 = Math.ceil(g.grid!.r) + 2, x1 = Math.floor(g.dialog!.r) - 4;
+            const y0 = Math.round(cells[0].y) - 8, y1 = Math.round(cells[0].y) + 8;
+            expect(x1 - x0, 'a strip between grid and dialog edge').toBeGreaterThan(4);
+            const img = PNG.sync.read(await page.screenshot({ clip: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 } }));
+            let white = 0;
+            for (let i = 0; i < img.data.length; i += 4)
+                if (img.data[i] > 245 && img.data[i + 1] > 245 && img.data[i + 2] > 245) white++;
+            expect(white, 'editor pixels past the grid edge').toBe(0);
         });
     });
 });

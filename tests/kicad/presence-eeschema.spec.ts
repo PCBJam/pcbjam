@@ -739,8 +739,7 @@ test("a peer's name tag stays solid across zoom after a wire was drawn (#60)", a
   for (let i = 0; i < 40; i++) {
     const hw = 30e4 * Math.pow(1.04, i);
     await page.evaluate((h) => (window as unknown as PresenceWindow).Module.kicadCollabFitViewport(76e4, 55e4, h, h * 0.68), hw);
-    await page.waitForTimeout(150);
-    const { chip, holes } = chipHoles(await canvas.screenshot());
+    const { chip, holes } = chipHoles(await settledShot(canvas));
     if (chip > 0 && holes > 4) bad.push(`step ${i}: ${holes} canvas pixels inside the chip`);
   }
   expect(bad, "glyph-box holes in the name tag").toEqual([]);
