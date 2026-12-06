@@ -2204,15 +2204,17 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                 if( lp && !lp->Trace().EndsWithVia() )
                     continue;
                 const VECTOR2I viaPos = ( lp && lp->Trace().EndsWithVia() ) ? lp->Trace().Via().Pos() : cand;
-                router.FixRoute( cand, nullptr, false, false );
-                if( router.SwitchLayer( next ) )
+                const bool fixed = router.FixRoute( cand, nullptr, false, false );
+                if( fixed && router.SwitchLayer( next ) )
                 {
                     placedVias.push_back( viaPos );
                     switched = true;
                     break;
                 }
-                // Roll back the unswitched fixed segment cleanly before trying the next offset
-                router.UndoLastSegment();
+                // Roll back ONLY if FixRoute actually pushed a new fixed stage (calling UndoLastSegment
+                // when FixRoute returned false pops an earlier stage and triggers PNS::NODE allocNodes abort!).
+                if( fixed )
+                    router.UndoLastSegment();
             }
             if( router.IsPlacingVia() )
                 router.ToggleViaPlacement();
@@ -2222,6 +2224,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                                     "Single switch layer failed" );
                 std::fprintf( stderr, "Single switch layer failed at step %d\n", i );
                 emitPnsResult( false, 1, "switch_layer" );
+                router.StopRouting();
                 lockGuard.restore();
                 return 1;
             }
@@ -2234,6 +2237,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                                     "Single move failed" );
                 std::fprintf( stderr, "Single move failed at step %d\n", i );
                 emitPnsResult( false, 1, "step" );
+                router.StopRouting();
                 lockGuard.restore();
                 return 1;
             }
@@ -2288,6 +2292,7 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         std::fprintf( stderr, "Single arrival blocked before %s (head at %.3f,%.3f, %.3f mm short)\n",
                       endEp.label.c_str(), bestHeadPos.x / 1e6, bestHeadPos.y / 1e6, bestHeadDist / 1e6 );
         emitPnsResult( false, 1, "arrive", endEp.label );
+        router.StopRouting();
         lockGuard.restore();
         return 1;
     }
