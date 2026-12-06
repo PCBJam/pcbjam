@@ -1547,6 +1547,7 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         emitPnsFailureJson( board, iface, router, "arrive", -1, to, router.GetCurrentLayer(), iface.allowedNets, shove,
                             "Diff pair blocked before reaching target " + padKey( pads[1] ) );
         emitPnsResult( false, 1, iface.refused ? "refused" : "arrive" );
+        router.StopRouting();
         lockGuard.restore();
         return 1;
     }
@@ -2204,17 +2205,34 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                 if( lp && !lp->Trace().EndsWithVia() )
                     continue;
                 const VECTOR2I viaPos = ( lp && lp->Trace().EndsWithVia() ) ? lp->Trace().Via().Pos() : cand;
-                const bool fixed = router.FixRoute( cand, nullptr, false, false );
-                if( fixed && router.SwitchLayer( next ) )
+                // FixRoute() returns realEnd (false for ordinary intermediate vias!). Track actual stage
+                // advancement via lp->CurrentNode() (changes iff m_fixedTail.AddStage ran). Never call
+                // UndoLastSegment() inside a shove retry loop (KiCad 10's UnfixRoute + RewindSpringbackTo
+                // can double-free a PNS::NODE and abort with allocNodes.find(this) != allocNodes.end()).
+                // Once Move() succeeds with lp->Trace().EndsWithVia(), commit the via once and switch layer;
+                // if SwitchLayer still fails, abort cleanly via StopRouting() without committing to board.
+                PNS::NODE* nodeBefore = lp ? lp->CurrentNode() : nullptr;
+                const bool routeFinished = router.FixRoute( cand, nullptr, false, false );
+                const bool addedStage = lp && ( lp->CurrentNode() != nodeBefore );
+                if( !routeFinished && addedStage )
                 {
+                    if( router.SwitchLayer( next ) )
+                    {
+                        placedVias.push_back( viaPos );
+                        switched = true;
+                        break;
+                    }
+                    // Do not call UndoLastSegment() or continue nudging after a committed shove stage;
+                    // StopRouting() below discards all uncommitted nodes cleanly.
+                    break;
+                }
+                else if( routeFinished )
+                {
+                    // Rare: intermediate nudge landed directly on target; keep placement
                     placedVias.push_back( viaPos );
                     switched = true;
                     break;
                 }
-                // Roll back ONLY if FixRoute actually pushed a new fixed stage (calling UndoLastSegment
-                // when FixRoute returned false pops an earlier stage and triggers PNS::NODE allocNodes abort!).
-                if( fixed )
-                    router.UndoLastSegment();
             }
             if( router.IsPlacingVia() )
                 router.ToggleViaPlacement();
