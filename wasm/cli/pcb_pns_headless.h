@@ -2199,40 +2199,39 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                                KiROUND( ( y + nudgeOffsets[oi][1] ) * 1e6 ) );
                 if( !router.Move( cand, nullptr ) )
                     continue;
-                // Check whether KiCad's LINE_PLACER actually placed a valid via BEFORE calling FixRoute,
-                // avoiding chained dogleg commits when a via cannot legally fit at `cand`!
+                // Check whether KiCad's LINE_PLACER actually placed a valid via with >= 1 segment BEFORE
+                // calling FixRoute: if SegmentCount() == 0 && EndsWithVia(), KiCad's LINE_PLACER::FixRoute
+                // (pns_line_placer.cpp:1608-1638) sets m_currentNode = nullptr and m_idle = true, causing
+                // any subsequent Move() to abort with allocNodes.find(this) != allocNodes.end()!
                 auto* lp = dynamic_cast<PNS::LINE_PLACER*>( router.Placer() );
-                if( lp && !lp->Trace().EndsWithVia() )
+                if( !lp || !lp->CurrentNode() )
+                    break;
+                const PNS::LINE tr = lp->Trace();
+                if( !tr.EndsWithVia() || tr.SegmentCount() < 1 )
                     continue;
-                const VECTOR2I viaPos = ( lp && lp->Trace().EndsWithVia() ) ? lp->Trace().Via().Pos() : cand;
-                // FixRoute() returns realEnd (false for ordinary intermediate vias!). Track actual stage
-                // advancement via lp->CurrentNode() (changes iff m_fixedTail.AddStage ran). Never call
-                // UndoLastSegment() inside a shove retry loop (KiCad 10's UnfixRoute + RewindSpringbackTo
-                // can double-free a PNS::NODE and abort with allocNodes.find(this) != allocNodes.end()).
-                // Once Move() succeeds with lp->Trace().EndsWithVia(), commit the via once and switch layer;
-                // if SwitchLayer still fails, abort cleanly via StopRouting() without committing to board.
-                PNS::NODE* nodeBefore = lp ? lp->CurrentNode() : nullptr;
+                const VECTOR2I viaPos = tr.Via().Pos();
+                // FixRoute() returns realEnd (false for ordinary intermediate vias!). Never use pointer
+                // inequality on CurrentNode() (freed-node address reuse makes it nondeterministic) and
+                // never call UndoLastSegment() inside a shove retry loop.
                 const bool routeFinished = router.FixRoute( cand, nullptr, false, false );
-                const bool addedStage = lp && ( lp->CurrentNode() != nodeBefore );
-                if( !routeFinished && addedStage )
+                if( routeFinished )
                 {
-                    if( router.SwitchLayer( next ) )
-                    {
-                        placedVias.push_back( viaPos );
-                        switched = true;
-                        break;
-                    }
-                    // Do not call UndoLastSegment() or continue nudging after a committed shove stage;
-                    // StopRouting() below discards all uncommitted nodes cleanly.
+                    // LINE_PLACER set m_idle=true (and possibly m_currentNode=nullptr) on an intermediate
+                    // via step — never continue the step loop on a finished/null placer!
                     break;
                 }
-                else if( routeFinished )
+                if( !lp->CurrentNode() )
+                    break;
+                if( router.SwitchLayer( next ) && router.GetCurrentLayer() == next )
                 {
-                    // Rare: intermediate nudge landed directly on target; keep placement
                     placedVias.push_back( viaPos );
                     switched = true;
                     break;
                 }
+                // If FixRoute consumed the via placement (clearing IsPlacingVia()), do NOT continue
+                // nudging on a mutated shove state; StopRouting() below discards uncommitted nodes cleanly.
+                if( !router.IsPlacingVia() )
+                    break;
             }
             if( router.IsPlacingVia() )
                 router.ToggleViaPlacement();
@@ -2249,7 +2248,8 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
         }
         else
         {
-            if( !router.Move( pt, nullptr ) )
+            auto* lpStep = dynamic_cast<PNS::LINE_PLACER*>( router.Placer() );
+            if( ( lpStep && !lpStep->CurrentNode() ) || !router.Move( pt, nullptr ) )
             {
                 emitPnsFailureJson( board, iface, router, "step", i, pt, here, iface.allowedNets, shove,
                                     "Single move failed" );
@@ -2259,7 +2259,13 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
                 lockGuard.restore();
                 return 1;
             }
-            router.FixRoute( pt, nullptr, false, false );
+            if( router.FixRoute( pt, nullptr, false, false ) )
+            {
+                // Intermediate step prematurely finished placer; never continue with null node
+                auto* lpPost = dynamic_cast<PNS::LINE_PLACER*>( router.Placer() );
+                if( lpPost && !lpPost->CurrentNode() )
+                    break;
+            }
         }
         i++;
     }
