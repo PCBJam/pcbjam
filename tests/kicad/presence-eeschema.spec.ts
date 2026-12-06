@@ -670,3 +670,79 @@ test("a peer selecting a column of labels gets readable tags, not a pile", async
 
   expect(hasAbort(testLogger)).toBe(false);
 });
+
+// #60: a peer's name tag turned into a row of pale blocks at some zoom
+// levels, once a wire had been drawn. Glyph quads write depth over their
+// transparent cells too; when the text overlay painted before its chip, the
+// (deeper) chip was rejected there and the canvas showed through each glyph
+// box. Paint order inside one view layer follows the R-tree, which a wire
+// preview and every zoom step reshuffle, so the chips now live on the layer
+// painted right before the text's.
+/** Canvas-coloured pixels inside the solid green chip(s): holes punched by glyph boxes. */
+function chipHoles(png: Buffer): { chip: number; holes: number } {
+  const img = PNG.sync.read(png);
+  const at = (x: number, y: number) => {
+    const i = (y * img.width + x) * 4;
+    return [img.data[i], img.data[i + 1], img.data[i + 2]];
+  };
+  const isGreen = ([r, g, b]: number[]) => r < 40 && g > 215 && b < 40;
+  let x0 = img.width, y0 = img.height, x1 = -1, y1 = -1, chip = 0;
+  for (let y = 0; y < img.height; y++)
+    for (let x = 0; x < img.width; x++)
+      if (isGreen(at(x, y))) {
+        chip++;
+        x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+        y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      }
+  let holes = 0;
+  // White text over green blends to (a, 255, a); the canvas is a warm off-white
+  // with green well below 250. Skip the antialiased 1 px rim.
+  for (let y = y0 + 1; y < y1; y++)
+    for (let x = x0 + 1; x < x1; x++) {
+      const [r, g] = at(x, y);
+      if (r > 200 && g < 250) holes++;
+    }
+  return { chip, holes };
+}
+
+test("a peer's name tag stays solid across zoom after a wire was drawn (#60)", async ({
+  page,
+  testLogger,
+}) => {
+  test.setTimeout(240000);
+  await bootAndOpen(page);
+  const canvas = await galPanel(page);
+  const box = (await canvas.boundingBox())!;
+
+  await page.evaluate(
+    ({ wire }) => {
+      const w = window as unknown as PresenceWindow;
+      w.Module.kicadCollabSetStyle(JSON.stringify({ selStrokeAlpha: 0, selFillAlpha: 0, chipBgAlpha: 1 }));
+      w.Module.kicadCollabFitViewport(76e4, 55e4, 40e4, 27e4);
+      w.Module.kicadCollabSetRemote(
+        JSON.stringify({ peers: [{ id: "p", name: "test-2 · pcb", color: "#00ff00", selection: [wire] }] }),
+      );
+    },
+    { wire: WIRE1 },
+  );
+  await expect.poll(async () => chipHoles(await canvas.screenshot()).chip, { timeout: 15000 }).toBeGreaterThan(0);
+
+  // Draw a wire (W, click, double-click to finish), like a person does.
+  await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.75);
+  await page.keyboard.press("w");
+  await page.mouse.click(box.x + box.width * 0.3, box.y + box.height * 0.75);
+  await page.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.75, { steps: 5 });
+  await page.mouse.dblclick(box.x + box.width * 0.6, box.y + box.height * 0.75);
+  await page.keyboard.press("Escape");
+
+  const bad: string[] = [];
+  for (let i = 0; i < 40; i++) {
+    const hw = 30e4 * Math.pow(1.04, i);
+    await page.evaluate((h) => (window as unknown as PresenceWindow).Module.kicadCollabFitViewport(76e4, 55e4, h, h * 0.68), hw);
+    await page.waitForTimeout(150);
+    const { chip, holes } = chipHoles(await canvas.screenshot());
+    if (chip > 0 && holes > 4) bad.push(`step ${i}: ${holes} canvas pixels inside the chip`);
+  }
+  expect(bad, "glyph-box holes in the name tag").toEqual([]);
+  expect(hasAbort(testLogger)).toBe(false);
+});

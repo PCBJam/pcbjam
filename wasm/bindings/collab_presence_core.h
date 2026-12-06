@@ -380,15 +380,14 @@ struct CORE
         if( !overlay )
         {
             // Depth layering near→deep: text (0) < chips (1) < shapes (2) —
-            // fork SetDepthOffset; see collab_presence_style.h.
-            overlay = view->MakeOverlay();
-            overlay->SetDepthOffset( PRESENCE_SHAPES_DEPTH_OFFSET );
+            // fork SetDepthOffset; shapes + chips on LAYER_SELECT_OVERLAY so
+            // they paint before the text (#60). See collab_presence_style.h.
+            overlay = makePresenceUnderOverlay( view, PRESENCE_SHAPES_DEPTH_OFFSET );
         }
 
         if( !chipOverlay )
         {
-            chipOverlay = view->MakeOverlay();
-            chipOverlay->SetDepthOffset( PRESENCE_CHIPS_DEPTH_OFFSET );
+            chipOverlay = makePresenceUnderOverlay( view, PRESENCE_CHIPS_DEPTH_OFFSET );
         }
 
         if( !textOverlay )
@@ -396,14 +395,12 @@ struct CORE
 
         if( !cursorOverlay )
         {
-            cursorOverlay = view->MakeOverlay();
-            cursorOverlay->SetDepthOffset( PRESENCE_SHAPES_DEPTH_OFFSET );
+            cursorOverlay = makePresenceUnderOverlay( view, PRESENCE_SHAPES_DEPTH_OFFSET );
         }
 
         if( !cursorChipOverlay )
         {
-            cursorChipOverlay = view->MakeOverlay();
-            cursorChipOverlay->SetDepthOffset( PRESENCE_CHIPS_DEPTH_OFFSET );
+            cursorChipOverlay = makePresenceUnderOverlay( view, PRESENCE_CHIPS_DEPTH_OFFSET );
         }
 
         if( !cursorTextOverlay )

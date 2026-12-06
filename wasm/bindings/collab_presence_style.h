@@ -14,6 +14,7 @@
 #ifdef __EMSCRIPTEN__
 
 #include <core/utf8.h>
+#include <layer_ids.h>
 #include <font/text_attributes.h>
 #include <gal/color4d.h>
 #include <gal/graphics_abstraction_layer.h>
@@ -366,6 +367,33 @@ public:
  */
 constexpr double PRESENCE_CHIPS_DEPTH_OFFSET  = 1.0;
 constexpr double PRESENCE_SHAPES_DEPTH_OFFSET = 2.0;
+
+/**
+ * Paint order (#60). The depth offsets above only decide who wins when the
+ * NEARER overlay is painted second; they cannot help when the text is painted
+ * first: its glyph quads write depth over their transparent cells too, and a
+ * chip painted afterwards (deeper) is rejected there, leaving glyph-box holes
+ * through which the canvas shows ("each letter a pale block"). Items of ONE
+ * view layer are painted in R-tree query order, which changes with geometry
+ * (zoom) and with other items on the layer (a wire preview), so the shapes,
+ * chips and pin dots go on LAYER_SELECT_OVERLAY instead: eeschema and pcbnew
+ * both paint it right before LAYER_GP_OVERLAY, where the text stays.
+ */
+class PRESENCE_UNDER_OVERLAY : public KIGFX::VIEW_OVERLAY
+{
+public:
+    std::vector<int> ViewGetLayers() const override { return { LAYER_SELECT_OVERLAY }; }
+};
+
+/** VIEW::MakeOverlay's body for the shapes/chips overlays (painted before the text). */
+inline std::shared_ptr<KIGFX::VIEW_OVERLAY> makePresenceUnderOverlay( KIGFX::VIEW* aView,
+                                                                      double aDepthOffset )
+{
+    auto overlay = std::make_shared<PRESENCE_UNDER_OVERLAY>();
+    overlay->SetDepthOffset( aDepthOffset );
+    aView->Add( overlay.get() );
+    return overlay;
+}
 
 /** VIEW::MakeOverlay's body, for the text overlay (make + Add to the view). */
 inline std::shared_ptr<PRESENCE_TEXT_OVERLAY> makePresenceTextOverlay( KIGFX::VIEW* aView )
