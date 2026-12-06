@@ -1184,7 +1184,8 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     // on the specified routing node so a closer competing mate pad/stub can NEVER silently hijack launch or landing!
     auto verifyActualDpPair = [&]( PNS::NODE* node, const char* role, const VECTOR2I& p, PNS::ITEM* prim,
                                    PAD* expectedMatePad, const DpEndpoint& expectedMateEp,
-                                   bool requireFound, nlohmann::json& actualOut ) -> bool {
+                                   bool requireFound, nlohmann::json& actualOut,
+                                   VECTOR2I* outAnchorP = nullptr, VECTOR2I* outAnchorN = nullptr ) -> bool {
         if( !node || !prim )
         {
             actualOut = { { "ok", false }, { "error", "missing routing node or primary item" } };
@@ -1203,6 +1204,12 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         PNS::ITEM* chosenMate = primIsP ? dpPair.PrimN() : dpPair.PrimP();
         const VECTOR2I chosenPrimPos = primIsP ? dpPair.AnchorP() : dpPair.AnchorN();
         const VECTOR2I chosenMatePos = primIsP ? dpPair.AnchorN() : dpPair.AnchorP();
+        if( outAnchorP && outAnchorN && dpPair.PrimP() && dpPair.PrimN() )
+        {
+            const bool kiPMatchesNetP = ( iface.GetNetCode( dpPair.PrimP()->Net() ) == netP );
+            *outAnchorP = kiPMatchesNetP ? dpPair.AnchorP() : dpPair.AnchorN();
+            *outAnchorN = kiPMatchesNetP ? dpPair.AnchorN() : dpPair.AnchorP();
+        }
         std::string chosenMatePad;
         if( chosenMate && chosenMate->Parent() && chosenMate->Parent()->Type() == PCB_PAD_T )
             chosenMatePad = padKey( static_cast<PAD*>( chosenMate->Parent() ) );
@@ -1278,7 +1285,9 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
 
     nlohmann::json actualStartJson = nlohmann::json::object();
     nlohmann::json actualEndJson = nlohmann::json::object();
-    const bool startMateOk = verifyActualDpPair( router.GetWorld(), "start", from, a, mateStartPad, mateStartEp, true, actualStartJson );
+    VECTOR2I startAnchorP = ( pads[0]->GetNetCode() == netP ) ? startEp.pos : mateStartEp.pos;
+    VECTOR2I startAnchorN = ( pads[0]->GetNetCode() == netP ) ? mateStartEp.pos : startEp.pos;
+    const bool startMateOk = verifyActualDpPair( router.GetWorld(), "start", from, a, mateStartPad, mateStartEp, true, actualStartJson, &startAnchorP, &startAnchorN );
     const bool endMateOk = verifyActualDpPair( router.GetWorld(), "end", to, b, mateEndPad, mateEndEp, true, actualEndJson );
     {
         nlohmann::json epLog = nlohmann::json::object();
@@ -1365,9 +1374,168 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         emitPnsFailureJson( board, iface, router, "start", -1, from, layer, iface.allowedNets, shove,
                             "No coupled launch at starting pad " + padKey( pads[0] ) );
         std::fprintf( stderr, "No coupled launch at starting pad %s\n", padKey( pads[0] ).c_str() );
+        emitPnsResult( false, 1, "start" );
         lockGuard.restore();
         return 1;
     }
+
+    // Track committed pair head coordinates across EVERY Move/FixRoute (Commit B10c):
+    // Upstream DIFF_PAIR_PLACER::routeHead() returns stale m_currentTraceOk=true (and leaves
+    // m_snapOnTarget=true!) when FitGateways() fails after an earlier waypoint FixRoute(), and
+    // tryWalkDp() initializes bestScore=1e14 > 0 returning an empty DIFF_PAIR when all 4 walks fail.
+    // Validating router.Placer()->Traces() on EVERY Move against the committed head (startP/N) and
+    // requested destination (endP/N) eliminates stale-trace commits cleanly inside the WASM layer.
+    VECTOR2I prevHeadP = startAnchorP;
+    VECTOR2I prevHeadN = startAnchorN;
+    VECTOR2I prevDir{ 0, 0 };
+    bool     hasPrevDir = false;
+    struct PairTraceCheck
+    {
+        bool     ok = false;
+        VECTOR2I startP, endP, startN, endN;
+        VECTOR2I dirP{ 0, 0 };
+        bool     hasVias = false;
+        double   spanNm = 0.0;
+    };
+    auto inspectPairTraces = [&]() -> PairTraceCheck {
+        PairTraceCheck out;
+        if( !router.Placer() )
+            return out;
+        const PNS::ITEM_SET trs = router.Placer()->Traces();
+        const PNS::LINE* lineP = nullptr;
+        const PNS::LINE* lineN = nullptr;
+        for( const PNS::ITEM* it : trs.CItems() )
+        {
+            if( !it || it->Kind() != PNS::ITEM::LINE_T )
+                continue;
+            auto* ln = static_cast<const PNS::LINE*>( it );
+            const int lnNet = iface.GetNetCode( ln->Net() );
+            if( lnNet == netP ) lineP = ln;
+            else if( lnNet == netN ) lineN = ln;
+        }
+        if( !lineP || !lineN || lineP->SegmentCount() < 1 || lineN->SegmentCount() < 1 )
+            return out;
+        out.startP  = lineP->CLine().CPoint( 0 );
+        out.endP    = lineP->CLine().CLastPoint();
+        out.startN  = lineN->CLine().CPoint( 0 );
+        out.endN    = lineN->CLine().CLastPoint();
+        if( lineP->PointCount() >= 2 )
+            out.dirP = lineP->CLine().CLastPoint() - lineP->CLine().CPoint( lineP->PointCount() - 2 );
+        out.hasVias = lineP->EndsWithVia() && lineN->EndsWithVia();
+        out.spanNm  = ( out.endP - out.endN ).EuclideanNorm();
+        // Trace MUST start at the previously committed head (rejects stale m_currentTrace from an earlier FixRoute!)
+        constexpr double headStartTolNm = 50000.0; // 0.05 mm
+        const bool startsAtHead =
+            ( out.startP - prevHeadP ).EuclideanNorm() <= headStartTolNm
+            && ( out.startN - prevHeadN ).EuclideanNorm() <= headStartTolNm;
+        if( !startsAtHead )
+            return out;
+        // Both legs must advance away from the previously committed head
+        constexpr double minAdvanceNm = 10000.0; // 0.01 mm
+        if( ( out.endP - prevHeadP ).EuclideanNorm() < minAdvanceNm
+            || ( out.endN - prevHeadN ).EuclideanNorm() < minAdvanceNm )
+            return out;
+        out.ok = true;
+        return out;
+    };
+    auto pairMidpointReached = [&]( const PairTraceCheck& tr, const VECTOR2I& targetPt, double tolMm ) -> bool {
+        const VECTOR2I mid = ( tr.endP + tr.endN ) / 2;
+        const double maxTolNm = std::max( tolMm * 1e6, 1.5 * tr.spanNm );
+        return ( mid - targetPt ).EuclideanNorm() <= maxTolNm;
+    };
+    // KiCad's DP_GATEWAYS::FitGateways only builds a 2-segment (entry_dir -> 45 deg turn) elbow from
+    // a committed EndingPrimitives() heading, so turning >45 deg between consecutive --through waypoints
+    // (e.g. South -> SE -> East) is geometrically impossible in one Move() and ALSO causes rhShoveOnly()
+    // to run m_shove on the stale previous trace. Detect >45 deg turns UP FRONT (before any Move!)
+    // and insert one clean octilinear 45 deg chamfer pivot toward targetPt.
+    auto computeChamferPivot = [&]( const VECTOR2I& targetPt, VECTOR2I& pivotOut, bool requireWideTurn ) -> bool {
+        if( !hasPrevDir || prevDir.EuclideanNorm() < 1000.0 )
+            return false;
+        const VECTOR2I midHead = ( prevHeadP + prevHeadN ) / 2;
+        const double dx = (double) ( targetPt.x - midHead.x ) / 1e6;
+        const double dy = (double) ( targetPt.y - midHead.y ) / 1e6;
+        const double dist = std::hypot( dx, dy );
+        if( dist < 1.2 )
+            return false;
+        static const int dirs[8][2] = { {1,0}, {1,1}, {0,1}, {-1,1}, {-1,0}, {-1,-1}, {0,-1}, {1,-1} };
+        const double pdx = (double) prevDir.x;
+        const double pdy = (double) prevDir.y;
+        const double plen = std::hypot( pdx, pdy );
+        int bestIdx = 0;
+        double bestDot = -2.0;
+        for( int k = 0; k < 8; ++k )
+        {
+            const double dlen = std::hypot( (double) dirs[k][0], (double) dirs[k][1] );
+            const double dot = ( pdx * dirs[k][0] + pdy * dirs[k][1] ) / ( plen * dlen );
+            if( dot > bestDot ) { bestDot = dot; bestIdx = k; }
+        }
+        auto unitDot = [&]( int k ) -> double {
+            const double dlen = std::hypot( (double) dirs[k][0], (double) dirs[k][1] );
+            return ( dx * dirs[k][0] + dy * dirs[k][1] ) / ( dist * dlen );
+        };
+        // If target is already within the legal <=45 deg forward cone of prevDir (cos 45 deg = 0.7071),
+        // no pre-chamfer is needed when requireWideTurn == true.
+        if( requireWideTurn && unitDot( bestIdx ) >= 0.705 )
+            return false;
+        const int leftIdx  = ( bestIdx + 1 ) % 8;
+        const int rightIdx = ( bestIdx + 7 ) % 8;
+        const int turnIdx = ( unitDot( leftIdx ) >= unitDot( rightIdx ) ) ? leftIdx : rightIdx;
+        if( unitDot( turnIdx ) <= 0.1 )
+            return false;
+        const int ux = dirs[bestIdx][0];
+        const int uy = dirs[bestIdx][1];
+        const int vx = dirs[turnIdx][0];
+        const int vy = dirs[turnIdx][1];
+        const bool turnIsDiag = ( vx != 0 && vy != 0 );
+        double pxMm = 0.0, pyMm = 0.0;
+        // Leave >=0.5 mm strictly-interior lead along prevDir AND >=0.5 mm headroom along turnDir
+        // so BOTH (midHead -> pivot) and (pivot -> targetPt) stay strictly inside KiCad's 2-segment FitGateways cone.
+        const double lead = 0.5;
+        if( turnIsDiag )
+        {
+            double d = ( dx * vx > 0.0 && dy * vy > 0.0 )
+                ? std::min( std::abs( dx ), std::abs( dy ) )
+                : 0.0;
+            const double maxLeg = std::max( std::abs( dx ), std::abs( dy ) ) - 0.5;
+            double diagLeg = ( d >= 1.6 && d <= maxLeg )
+                ? ( d - 2.0 * lead )
+                : std::min( 1.5, std::max( 0.6, 0.3 * dist ) );
+            pxMm = ux * lead + vx * diagLeg;
+            pyMm = uy * lead + vy * diagLeg;
+        }
+        else
+        {
+            double d = std::abs( std::abs( dx ) - std::abs( dy ) );
+            double axLeg = ( d >= 1.6 && d <= dist - 1.0 )
+                ? ( d - 2.0 * lead )
+                : std::min( 1.5, std::max( 0.6, 0.3 * dist ) );
+            pxMm = ux * lead + vx * axLeg;
+            pyMm = uy * lead + vy * axLeg;
+        }
+        pivotOut = VECTOR2I( midHead.x + KiROUND( pxMm * 1e6 ), midHead.y + KiROUND( pyMm * 1e6 ) );
+        return true;
+    };
+    auto tryStepSingle = [&]( const VECTOR2I& pt, double tolMm ) -> PairTraceCheck {
+        auto checkOnce = [&]() -> PairTraceCheck {
+            PairTraceCheck t = inspectPairTraces();
+            if( t.ok && pairMidpointReached( t, pt, tolMm ) )
+                return t;
+            return PairTraceCheck{};
+        };
+        if( router.Move( pt, nullptr ) )
+        {
+            PairTraceCheck t0 = checkOnce();
+            if( t0.ok ) return t0;
+        }
+        router.FlipPosture();
+        if( router.Move( pt, nullptr ) )
+        {
+            PairTraceCheck t1 = checkOnce();
+            if( t1.ok ) return t1;
+        }
+        router.FlipPosture();
+        return PairTraceCheck{};
+    };
 
     int i = 0;
     for( const auto& step : plan["steps"] )
@@ -1430,12 +1598,35 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 if( !router.IsPlacingVia() )
                     router.ToggleViaPlacement();
                 VECTOR2I pt( KiROUND( ( x + off[0] ) * 1e6 ), KiROUND( ( y + off[1] ) * 1e6 ) );
-                if( router.Move( pt, nullptr ) )
+                auto tryViaAt = [&]() -> PairTraceCheck {
+                    if( router.Move( pt, nullptr ) )
+                    {
+                        PairTraceCheck t0 = inspectPairTraces();
+                        if( t0.ok && t0.hasVias && pairMidpointReached( t0, pt, 2.5 ) )
+                            return t0;
+                    }
+                    router.FlipPosture();
+                    if( !router.IsPlacingVia() )
+                        router.ToggleViaPlacement();
+                    if( router.Move( pt, nullptr ) )
+                    {
+                        PairTraceCheck t1 = inspectPairTraces();
+                        if( t1.ok && t1.hasVias && pairMidpointReached( t1, pt, 2.5 ) )
+                            return t1;
+                    }
+                    router.FlipPosture();
+                    return PairTraceCheck{};
+                };
+                PairTraceCheck tr = tryViaAt();
+                if( tr.ok )
                 {
                     const int addedBefore = iface.addedCount;
                     router.FixRoute( pt, nullptr, false, false );
-                    if( router.SwitchLayer( next ) )
+                    if( router.SwitchLayer( next ) && router.GetCurrentLayer() == next )
                     {
+                        prevHeadP = tr.endP;
+                        prevHeadN = tr.endN;
+                        hasPrevDir = false;
                         switched = true;
                         break;
                     }
@@ -1451,6 +1642,8 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                 emitPnsFailureJson( board, iface, router, "switch_layer", i, point, here, iface.allowedNets, shove,
                                     "No legal paired layer change" );
                 std::fprintf( stderr, "No legal paired layer change at waypoint %d (%.2f,%.2f)\n", i, x, y );
+                emitPnsResult( false, 1, "switch_layer" );
+                router.StopRouting();
                 lockGuard.restore();
                 return 1;
             }
@@ -1458,19 +1651,79 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         else
         {
             static const double nudges[][2] = { {0,0}, {0.5,0}, {-0.5,0}, {0,0.5}, {0,-0.5}, {1.0,1.0}, {-1.0,-1.0} };
-            bool moved = false;
-            for( const auto& off : nudges )
-            {
-                VECTOR2I pt( KiROUND( ( x + off[0] ) * 1e6 ), KiROUND( ( y + off[1] ) * 1e6 ) );
-                if( router.Move( pt, nullptr ) )
+            auto tryNudgedWaypoint = [&]() -> bool {
+                for( const auto& off : nudges )
                 {
-                    router.FixRoute( pt, nullptr, false, false );
-                    moved = true;
-                    break;
+                    VECTOR2I pt( KiROUND( ( x + off[0] ) * 1e6 ), KiROUND( ( y + off[1] ) * 1e6 ) );
+                    PairTraceCheck tr = tryStepSingle( pt, 1.5 );
+                    if( tr.ok )
+                    {
+                        router.FixRoute( pt, nullptr, false, false );
+                        prevHeadP = tr.endP;
+                        prevHeadN = tr.endN;
+                        if( tr.dirP.EuclideanNorm() > 1000.0 )
+                        {
+                            prevDir = tr.dirP;
+                            hasPrevDir = true;
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // If the next mandatory waypoint requires a >45 deg turn from the committed heading,
+            // take the clean 45 deg chamfer pivot FIRST so rhShoveOnly never runs on a stale trace!
+            if( hasPrevDir )
+            {
+                VECTOR2I pivot;
+                if( computeChamferPivot( point, pivot, true ) )
+                {
+                    PairTraceCheck trPivot = tryStepSingle( pivot, 1.5 );
+                    if( trPivot.ok )
+                    {
+                        router.FixRoute( pivot, nullptr, false, false );
+                        prevHeadP = trPivot.endP;
+                        prevHeadN = trPivot.endN;
+                        if( trPivot.dirP.EuclideanNorm() > 1000.0 )
+                        {
+                            prevDir = trPivot.dirP;
+                            hasPrevDir = true;
+                        }
+                    }
+                }
+            }
+            bool moved = tryNudgedWaypoint();
+            if( !moved && hasPrevDir )
+            {
+                VECTOR2I pivot;
+                if( computeChamferPivot( point, pivot, false ) )
+                {
+                    PairTraceCheck trPivot = tryStepSingle( pivot, 1.5 );
+                    if( trPivot.ok )
+                    {
+                        router.FixRoute( pivot, nullptr, false, false );
+                        prevHeadP = trPivot.endP;
+                        prevHeadN = trPivot.endN;
+                        if( trPivot.dirP.EuclideanNorm() > 1000.0 )
+                        {
+                            prevDir = trPivot.dirP;
+                            hasPrevDir = true;
+                        }
+                        moved = tryNudgedWaypoint();
+                    }
                 }
             }
             if( !moved )
-                std::fprintf( stderr, "Skipped blocked intermediate waypoint %d (%.2f,%.2f)\n", i, x, y );
+            {
+                // Fail closed on unreachable mandatory --through waypoint (never silently skip a requested corridor!)
+                emitPnsFailureJson( board, iface, router, "step", i, point, here, iface.allowedNets, shove,
+                                    "Blocked mandatory diff-pair waypoint" );
+                std::fprintf( stderr, "Blocked mandatory diff-pair waypoint %d (%.2f,%.2f)\n", i, x, y );
+                emitPnsResult( false, 1, "step" );
+                router.StopRouting();
+                lockGuard.restore();
+                return 1;
+            }
         }
         i++;
     }
@@ -1510,15 +1763,22 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                     router.ToggleViaPlacement();
                 if( router.Move( pt, nullptr ) )
                 {
-                    const int addedBefore = iface.addedCount;
-                    router.FixRoute( pt, nullptr, false, false );
-                    if( router.SwitchLayer( targetPnsLayer ) )
+                    PairTraceCheck tr = inspectPairTraces();
+                    if( tr.ok && tr.hasVias )
                     {
-                        switched = true;
-                        break;
+                        const int addedBefore = iface.addedCount;
+                        router.FixRoute( pt, nullptr, false, false );
+                        if( router.SwitchLayer( targetPnsLayer ) && router.GetCurrentLayer() == targetPnsLayer )
+                        {
+                            prevHeadP = tr.endP;
+                            prevHeadN = tr.endN;
+                            hasPrevDir = false;
+                            switched = true;
+                            break;
+                        }
+                        if( iface.addedCount > addedBefore )
+                            break;
                     }
-                    if( iface.addedCount > addedBefore )
-                        break;
                 }
             }
         }
@@ -1527,8 +1787,9 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     }
 
     // Target arrival helper: resolves LIVE PNS::ITEM* from immutable BOARD_ITEM* on the ACTIVE routing
-    // node (never dereferencing stale pre-FixRoute or pre-FlipPosture PNS::ITEM* pointers!) and verifies
-    // FindDpPrimitivePair (fail-closed, requireFound=true) right before EVERY landing posture!
+    // node (never dereferencing stale pre-FixRoute or pre-FlipPosture PNS::ITEM* pointers!), verifies
+    // FindDpPrimitivePair (fail-closed, requireFound=true), AND verifies router.Placer()->Traces()
+    // starts at (prevHeadP, prevHeadN) and reaches BOTH live P/N target anchors BEFORE calling FixRoute()!
     nlohmann::json finalLandingJson = nlohmann::json::object();
     auto trySnap = [&]( const VECTOR2I& targetPt, PAD* targetPad, const DpEndpoint& origTargetEp,
                         PAD* expectedMatePad, const DpEndpoint& expectedMateEp ) -> bool {
@@ -1540,11 +1801,25 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             if( !activeTarget )
                 return false;
             nlohmann::json snapCheck = nlohmann::json::object();
+            VECTOR2I targetAnchorP, targetAnchorN;
             if( !verifyActualDpPair( activeNode, "landing", targetPt, activeTarget,
-                                     expectedMatePad, expectedMateEp, true, snapCheck ) )
+                                     expectedMatePad, expectedMateEp, true, snapCheck,
+                                     &targetAnchorP, &targetAnchorN ) )
                 return false;
-            if( router.Move( targetPt, activeTarget ) && router.FixRoute( targetPt, activeTarget, false, false ) )
+            if( !router.Move( targetPt, activeTarget ) )
+                return false;
+            PairTraceCheck tr = inspectPairTraces();
+            constexpr double arriveTolNm = 50000.0; // 0.05 mm
+            const bool reachesBoth =
+                tr.ok
+                && ( tr.endP - targetAnchorP ).EuclideanNorm() <= arriveTolNm
+                && ( tr.endN - targetAnchorN ).EuclideanNorm() <= arriveTolNm;
+            if( !reachesBoth )
+                return false;
+            if( router.FixRoute( targetPt, activeTarget, false, false ) )
             {
+                prevHeadP = tr.endP;
+                prevHeadN = tr.endN;
                 finalLandingJson = snapCheck;
                 finalLandingJson.erase( "ok" );
                 finalLandingJson["snapOk"] = true;
@@ -1571,6 +1846,28 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     {
         const VECTOR2I toMate = mateEndEp.pos;
         finished = trySnap( toMate, mateEndPad, mateEndEp, pads[1], endEp );
+        if( !finished && hasPrevDir )
+        {
+            VECTOR2I mid = ( to + toMate ) / 2;
+            VECTOR2I pivot;
+            if( computeChamferPivot( mid, pivot, false ) )
+            {
+                PairTraceCheck trPivot = tryStepSingle( pivot, 1.5 );
+                if( trPivot.ok )
+                {
+                    router.FixRoute( pivot, nullptr, false, false );
+                    prevHeadP = trPivot.endP;
+                    prevHeadN = trPivot.endN;
+                    if( trPivot.dirP.EuclideanNorm() > 1000.0 )
+                    {
+                        prevDir = trPivot.dirP;
+                        hasPrevDir = true;
+                    }
+                    finished = trySnap( to, pads[1], endEp, mateEndPad, mateEndEp )
+                        || trySnap( toMate, mateEndPad, mateEndEp, pads[1], endEp );
+                }
+            }
+        }
         if( !finished )
         {
             VECTOR2I mid = ( to + toMate ) / 2;
@@ -1580,9 +1877,17 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
                            alen > 1.0 ? KiROUND( axis.x / alen * 2.0e6 ) : KiROUND( 2.0e6 ) );
             for( const VECTOR2I& lead : { mid + perp, mid - perp, mid } )
             {
-                if( router.Move( lead, nullptr ) )
+                PairTraceCheck tr = tryStepSingle( lead, 2.0 );
+                if( tr.ok )
                 {
                     router.FixRoute( lead, nullptr, false, false );
+                    prevHeadP = tr.endP;
+                    prevHeadN = tr.endN;
+                    if( tr.dirP.EuclideanNorm() > 1000.0 )
+                    {
+                        prevDir = tr.dirP;
+                        hasPrevDir = true;
+                    }
                     if( trySnap( to, pads[1], endEp, mateEndPad, mateEndEp )
                         || trySnap( toMate, mateEndPad, mateEndEp, pads[1], endEp ) )
                     {
