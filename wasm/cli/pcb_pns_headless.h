@@ -2243,32 +2243,50 @@ static int headlessSingleRoute( BOARD* board, const char* netName, const char* o
     }
 
     const int finalLayer = ( router.GetCurrentLayer() >= 0 ) ? router.GetCurrentLayer() : endEp.layer;
+    VECTOR2I bestHeadPos = endEp.pos;
+    double bestHeadDist = 1e18;
+    auto reachedTarget = [&]( const VECTOR2I& head ) -> bool {
+        const double d = ( head - endEp.pos ).EuclideanNorm();
+        if( d < bestHeadDist )
+        {
+            bestHeadDist = d;
+            bestHeadPos = head;
+        }
+        if( d <= 50000.0 )
+            return true;
+        if( endEp.boardItem && endEp.boardItem->Type() == PCB_PAD_T )
+        {
+            auto* endPad = static_cast<PAD*>( endEp.boardItem );
+            if( padShapeTouchesPoint( endPad, static_cast<PCB_LAYER_ID>( finalLayer ), head, 50000 ) )
+                return true;
+        }
+        return false;
+    };
     // Try both KiCad native 45-degree postures (default + FlipPosture, matching KiCad's '/' key) before failing arrival!
+    // Never silently FixRoute a partial stub that stopped short of the target (which masked the real obstacle as anchor_unattached).
     auto tryArrive = [&]() -> bool {
         if( router.Move( endEp.pos, endEp.item ) )
         {
-            const bool reached = !router.Placer()
-                                 || ( router.Placer()->CurrentEnd() - endEp.pos ).EuclideanNorm() <= 50000.0;
-            if( reached && router.FixRoute( endEp.pos, endEp.item, true, false ) )
+            const VECTOR2I head = router.Placer() ? router.Placer()->CurrentEnd() : endEp.pos;
+            if( reachedTarget( head ) && router.FixRoute( endEp.pos, endEp.item, true, false ) )
                 return true;
         }
         router.FlipPosture();
         if( router.Move( endEp.pos, endEp.item ) )
         {
-            const bool reached = !router.Placer()
-                                 || ( router.Placer()->CurrentEnd() - endEp.pos ).EuclideanNorm() <= 50000.0;
-            if( reached && router.FixRoute( endEp.pos, endEp.item, true, false ) )
+            const VECTOR2I head = router.Placer() ? router.Placer()->CurrentEnd() : endEp.pos;
+            if( reachedTarget( head ) && router.FixRoute( endEp.pos, endEp.item, true, false ) )
                 return true;
         }
         router.FlipPosture();
-        // Final fallback to KiCad's normal FixRoute behavior if head already snapped onto endEp.item
-        return router.Move( endEp.pos, endEp.item ) && router.FixRoute( endEp.pos, endEp.item, true, false );
+        return false;
     };
     if( !tryArrive() )
     {
-        emitPnsFailureJson( board, iface, router, "arrive", i, endEp.pos, finalLayer,
-                            iface.allowedNets, shove, "Single arrival failed at " + endEp.label );
-        std::fprintf( stderr, "Single arrival failed at %s\n", endEp.label.c_str() );
+        emitPnsFailureJson( board, iface, router, "arrive", i, bestHeadPos, finalLayer,
+                            iface.allowedNets, shove, "Single arrival blocked before " + endEp.label );
+        std::fprintf( stderr, "Single arrival blocked before %s (head at %.3f,%.3f, %.3f mm short)\n",
+                      endEp.label.c_str(), bestHeadPos.x / 1e6, bestHeadPos.y / 1e6, bestHeadDist / 1e6 );
         emitPnsResult( false, 1, "arrive", endEp.label );
         lockGuard.restore();
         return 1;
