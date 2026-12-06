@@ -596,7 +596,11 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         if( !plan.contains( "steps" ) )
             plan["steps"] = nlohmann::json::array();
         if( !plan.at( "steps" ).is_array() || plan.at( "steps" ).size() > 64 )
+        {
+            std::fprintf( stderr, "INVALID_INPUT: steps must be an array of at most 64 waypoints\n" );
+            emitPnsResult( false, 4, "invalid_input" );
             return 4;
+        }
     }
 
     const auto padKey = []( const PAD* pad ) {
@@ -609,7 +613,11 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             if( pad->GetNetname() == wxString::FromUTF8( netName ) )
                 allPads.push_back( pad );
     if( allPads.size() < 2 )
+    {
+        std::fprintf( stderr, "INVALID_ENDPOINT: net %s has fewer than 2 pads (%zu)\n", netName, allPads.size() );
+        emitPnsResult( false, 4, "invalid_endpoint" );
         return 4;
+    }
 
     std::vector<PAD*> pads;
     if( plan.contains( "startPad" ) && plan.contains( "endPad" ) )
@@ -623,13 +631,23 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             if( padKey( p ) == eKey ) ePad = p;
         }
         if( !sPad || !ePad || sPad == ePad )
+        {
+            std::fprintf( stderr, "INVALID_ENDPOINT: startPad=%s (%s) endPad=%s (%s) on net %s\n",
+                          sKey.c_str(), sPad ? "ok" : "not_found", eKey.c_str(), ePad ? "ok" : "not_found", netName );
+            emitPnsResult( false, 4, "invalid_endpoint" );
             return 4;
+        }
         pads = { sPad, ePad };
     }
     else
     {
         if( allPads.size() != 2 )
+        {
+            std::fprintf( stderr, "INVALID_ENDPOINT: net %s has %zu pads; pass explicit startPad and endPad\n",
+                          netName, allPads.size() );
+            emitPnsResult( false, 4, "invalid_endpoint" );
             return 4;
+        }
         pads = allPads;
         if( plan.value( "reverse", false ) )
             std::reverse( pads.begin(), pads.end() );
@@ -644,7 +662,12 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         netInfoP = pads.front()->GetNet();
         netInfoN = board->FindNet( wxString::FromUTF8( plan.at( "mateNet" ).get<std::string>() ) );
         if( !netInfoP || !netInfoN || netInfoP == netInfoN )
+        {
+            std::fprintf( stderr, "INVALID_ENDPOINT: mateNet %s not found or equals %s\n",
+                          plan.at( "mateNet" ).get<std::string>().c_str(), netName );
+            emitPnsResult( false, 4, "invalid_endpoint" );
             return 4;
+        }
         netP = netInfoP->GetNetCode();
         netN = netInfoN->GetNetCode();
         // Only enable custom rule resolver when KiCad's native suffix matcher doesn't recognize the pair
@@ -658,7 +681,11 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     else
     {
         if( !DRC_ENGINE::IsNetADiffPair( board, pads.front()->GetNet(), netP, netN ) )
+        {
+            std::fprintf( stderr, "INVALID_ENDPOINT: net %s is not a diff pair and no mateNet was supplied\n", netName );
+            emitPnsResult( false, 4, "invalid_endpoint" );
             return 4;
+        }
     }
 
     int mateCode = ( pads.front()->GetNetCode() == netP ) ? netN : netP;
@@ -668,7 +695,11 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             if( pad->GetNetCode() == mateCode )
                 matePads.push_back( pad );
     if( matePads.size() < 2 )
+    {
+        std::fprintf( stderr, "INVALID_ENDPOINT: mate net has fewer than 2 pads (%zu)\n", matePads.size() );
+        emitPnsResult( false, 4, "invalid_endpoint" );
         return 4;
+    }
 
     // Honor explicit mateStartPad / mateEndPad when provided (fail closed if invalid); otherwise nearest mate pads.
     auto findMatePad = [&]( const std::string& key ) -> PAD* {
@@ -694,7 +725,8 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         mateStartPad = findMatePad( plan.at( "mateStartPad" ).get<std::string>() );
         if( !mateStartPad )
         {
-            std::fprintf( stderr, "Invalid mateStartPad: %s\n", plan.at( "mateStartPad" ).get<std::string>().c_str() );
+            std::fprintf( stderr, "INVALID_ENDPOINT: Invalid mateStartPad: %s\n", plan.at( "mateStartPad" ).get<std::string>().c_str() );
+            emitPnsResult( false, 4, "invalid_endpoint" );
             return 4;
         }
     }
@@ -703,14 +735,19 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
         mateEndPad = findMatePad( plan.at( "mateEndPad" ).get<std::string>() );
         if( !mateEndPad )
         {
-            std::fprintf( stderr, "Invalid mateEndPad: %s\n", plan.at( "mateEndPad" ).get<std::string>().c_str() );
+            std::fprintf( stderr, "INVALID_ENDPOINT: Invalid mateEndPad: %s\n", plan.at( "mateEndPad" ).get<std::string>().c_str() );
+            emitPnsResult( false, 4, "invalid_endpoint" );
             return 4;
         }
     }
     if( !mateStartPad ) mateStartPad = nearestMate( pads[0]->GetPosition(), mateEndPad );
     if( !mateEndPad ) mateEndPad = nearestMate( pads[1]->GetPosition(), mateStartPad );
     if( !mateStartPad || !mateEndPad || mateStartPad == mateEndPad )
+    {
+        std::fprintf( stderr, "INVALID_ENDPOINT: could not resolve two distinct mate pads\n" );
+        emitPnsResult( false, 4, "invalid_endpoint" );
         return 4;
+    }
 
     const bool shove = plan.value( "shove", false );
     std::unordered_set<std::string> lockedNets;
@@ -1036,7 +1073,13 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     auto* a = startEp.item;
     auto* b = endEp.item;
     if( !a || !b )
+    {
+        std::fprintf( stderr, "INVALID_ENDPOINT: PNS world item missing for %s or %s\n",
+                      padKey( pads[0] ).c_str(), padKey( pads[1] ).c_str() );
+        emitPnsResult( false, 4, "invalid_endpoint" );
+        lockGuard.restore();
         return 4;
+    }
 
     const auto from = startEp.pos, to = endEp.pos;
 
@@ -1331,7 +1374,13 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
     {
         const double x = step.at( "x" ), y = step.at( "y" );
         if( !std::isfinite( x ) || !std::isfinite( y ) || std::abs( x ) > 1000 || std::abs( y ) > 1000 )
+        {
+            std::fprintf( stderr, "INVALID_INPUT: step %d coordinates out of range\n", i );
+            emitPnsResult( false, 4, "invalid_input" );
+            router.StopRouting();
+            lockGuard.restore();
             return 4;
+        }
         const VECTOR2I point( KiROUND( x * 1e6 ), KiROUND( y * 1e6 ) );
         const int here = router.GetCurrentLayer();
         int next = here;
@@ -1344,6 +1393,9 @@ static int headlessPairProbe( BOARD* board, const char* netName, const char* out
             if( !okL )
             {
                 std::fprintf( stderr, "Invalid step layer: %s at step %d\n", lName.c_str(), i );
+                emitPnsResult( false, 4, "invalid_step_layer" );
+                router.StopRouting();
+                lockGuard.restore();
                 return 4;
             }
             next = iface.GetPNSLayerFromBoardLayer( targetL );
