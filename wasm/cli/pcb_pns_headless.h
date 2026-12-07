@@ -297,9 +297,11 @@ static void emitPnsFailureJson( BOARD* board, PNS_KICAD_IFACE& iface, PNS::ROUTE
         for( const VECTOR2I& ep : extraScanPts )
             scanPts.push_back( ep );
     }
+    bool usedProximityFallback = isArrive;
     std::vector<Hit> hits = collectHits( scanPts, isArrive ? 2.5e6 : 1.2e6 );
     if( hits.empty() && !isArrive )
     {
+        usedProximityFallback = true;
         if( ( at - scanAt ).EuclideanNorm() > 50000.0 )
             scanPts.push_back( at );
         for( const VECTOR2I& ep : extraScanPts )
@@ -320,11 +322,13 @@ static void emitPnsFailureJson( BOARD* board, PNS_KICAD_IFACE& iface, PNS::ROUTE
             { "uuid", h.uuid },
             { "locked", h.locked },
             { "distMm", h.distMm },
-            { "at", { h.x, h.y } }
+            { "at", { h.x, h.y } },
+            { "source", usedProximityFallback ? "proximity_scan" : "head_scan" }
         };
         cols.push_back( cj );
         if( cols.size() >= 6 ) break;
     }
+    out["colliderSource"] = usedProximityFallback ? "proximity_scan" : "head_scan";
     out["nearby"] = cols;
     out["colliders"] = cols;
     std::fprintf( stderr, "PNS_FAIL %s\n", out.dump().c_str() );
@@ -3367,19 +3371,33 @@ static int headlessTuneNet( BOARD* board, const char* netName, const char* outpu
 
         if( hasAt )
         {
+            // Strict weak ordering (transitive, cycle-free): 0.25 mm quantized distance bin asc,
+            // then segment length desc, then exact distance asc, then deterministic segment key.
             std::sort( netSegs.begin(), netSegs.end(), [&]( PCB_TRACK* a, PCB_TRACK* b ) {
                 const double da = ( SEG( a->GetStart(), a->GetEnd() ).NearestPoint( atPt ) - atPt ).EuclideanNorm();
                 const double db = ( SEG( b->GetStart(), b->GetEnd() ).NearestPoint( atPt ) - atPt ).EuclideanNorm();
-                if( std::abs( da - db ) > 50000.0 )
+                const long long binA = static_cast<long long>( std::floor( da / 250000.0 ) );
+                const long long binB = static_cast<long long>( std::floor( db / 250000.0 ) );
+                if( binA != binB )
+                    return binA < binB;
+                const double la = a->GetLength();
+                const double lb = b->GetLength();
+                if( la != lb )
+                    return la > lb;
+                if( da != db )
                     return da < db;
-                return a->GetLength() > b->GetLength();
+                return segKey( a ) < segKey( b );
             } );
         }
         else
         {
-            // Longest straight segment first so meanders land on open long runs before tight elbows
-            std::sort( netSegs.begin(), netSegs.end(), []( PCB_TRACK* a, PCB_TRACK* b ) {
-                return a->GetLength() > b->GetLength();
+            // Longest straight segment first with deterministic tie-break
+            std::sort( netSegs.begin(), netSegs.end(), [&]( PCB_TRACK* a, PCB_TRACK* b ) {
+                const double la = a->GetLength();
+                const double lb = b->GetLength();
+                if( la != lb )
+                    return la > lb;
+                return segKey( a ) < segKey( b );
             } );
         }
 
