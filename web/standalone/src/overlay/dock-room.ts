@@ -12,6 +12,10 @@ import { panelDock, type DockRect, type DockRects } from "./panel-dock";
  * on keeps the placeholders as wide as the docked sides (requestDockRoom). An editor without
  * the function, or one that stops answering, leaves the dock in "inset" mode: the editor's box
  * is narrowed, as before 0009.
+ *
+ * The dock belongs to one editor at a time, the one that asked last. Each editor names itself
+ * with an object of its own (its owner): an answer that arrives for an editor that is gone or
+ * was replaced changes nothing, and neither does that editor's cleanup.
  */
 
 /** The engine export this needs. Missing on the other tools and on an older engine. */
@@ -79,17 +83,22 @@ export function wxRectToRoot(
   };
 }
 
+/** How long a failed driver waits for the editor to take its placeholders away. */
+const CLEAR_WAIT_MS = 3000;
+
 /**
  * Sends the docked widths to the engine. One request at a time and the latest widths win: a
  * change that comes while a request is out goes when its answer is in. At most one request per
  * animation frame, which is what dragging a side's edge produces. A call that throws, is
- * rejected or is not confirmed ends the driver: it clears the placeholders and reports why.
+ * rejected or is not confirmed ends the driver: it clears the placeholders and then reports
+ * why. A driver that was stopped reports nothing.
  */
 export function createDockRoomDriver(opts: {
   call: (left: number, right: number) => unknown;
   onRects: (rects: { left: DockRect | null; right: DockRect | null }) => void;
   onFail: (why: string) => void;
   nextFrame?: (cb: () => void) => void;
+  clearWaitMs?: number;
 }) {
   const nextFrame = opts.nextFrame ?? ((cb: () => void) => void requestAnimationFrame(cb));
   let want = { left: 0, right: 0 };
@@ -98,18 +107,33 @@ export function createDockRoomDriver(opts: {
   let frameUsed = false;
   let waiting = false;
   let dead = false;
+  let stopped = false;
 
   const fail = (why: string) => {
     if (dead) return;
     dead = true;
+    // The caller narrows the editor's box next. A placeholder still in the layout then takes
+    // the docked side's room a second time, so the editor takes them away first and the
+    // report waits for that: until it is done, has failed, or has taken too long.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let reported = false;
+    const report = () => {
+      if (reported) return;
+      reported = true;
+      clearTimeout(timer);
+      if (!stopped) opts.onFail(why);
+    };
     try {
-      // No placeholder may stay behind under a box that is about to be narrowed.
       const cleared = opts.call(0, 0);
-      if (isThenable(cleared)) void Promise.resolve(cleared).catch(() => {});
+      if (isThenable(cleared)) {
+        timer = setTimeout(report, opts.clearWaitMs ?? CLEAR_WAIT_MS);
+        Promise.resolve(cleared).then(report, report);
+        return;
+      }
     } catch {
       /* the engine is gone; nothing left to clear */
     }
-    opts.onFail(why);
+    report();
   };
 
   const pump = () => {
@@ -166,12 +190,24 @@ export function createDockRoomDriver(opts: {
     },
     stop() {
       dead = true;
+      stopped = true;
     },
   };
 }
 
 type Driver = ReturnType<typeof createDockRoomDriver>;
+/** The editor the dock belongs to: the one whose settleDockRoom came last. */
+let owner: object | null = null;
 let running: { driver: Driver; stop: () => void } | null = null;
+
+/** Ends what runs for whoever had the dock, and goes back to inset mode. */
+function end() {
+  const was = running;
+  running = null;
+  was?.driver.stop();
+  was?.stop();
+  panelDock.setMode("inset");
+}
 
 function origins(): { canvas: { x: number; y: number }; root: { x: number; y: number } } | null {
   const canvas = document.getElementById("canvas");
@@ -196,13 +232,19 @@ function store(rects: { left: DockRect | null; right: DockRect | null }) {
  * Asked once, at the end of the boot while the boot cover is still up: can this editor make
  * room for docked panels inside its own layout? Yes puts the dock in spacer mode and starts
  * the driver. No (another tool, an older engine, no answer in time) leaves inset mode.
+ *
+ * `by` is the asking editor's owner object (see the top of the file), the one it hands to
+ * stopDockRoom when it goes away. The dock is its from this call on. If it is no longer its
+ * when the editor's answer is in, the answer is dropped and this answers false.
  */
 export async function settleDockRoom(
   mod: DockRoomModule | null | undefined,
+  by: object,
   opts: { log?: (line: string) => void; timeoutMs?: number } = {},
 ): Promise<boolean> {
   const log = opts.log ?? (() => {});
-  stopDockRoom();
+  end();
+  owner = by;
   const call = mod?.kicadSetDockRoom;
   if (typeof call !== "function") return false;
 
@@ -214,9 +256,11 @@ export async function settleDockRoom(
       raw = await Promise.race([Promise.resolve(raw), late]);
     }
   } catch (err) {
-    log(`[dock-room] kicadSetDockRoom failed: ${String(err)}`);
+    if (owner === by) log(`[dock-room] kicadSetDockRoom failed: ${String(err)}`);
     return false;
   }
+  // The editor went away, or another one asked, while this answer was on its way.
+  if (owner !== by) return false;
   if (!parseDockRoomAnswer(raw)?.ok) {
     log("[dock-room] this editor narrows its window for docked panels");
     return false;
@@ -226,8 +270,9 @@ export async function settleDockRoom(
     call: (left, right) => call.call(mod, left, right),
     onRects: store,
     onFail: (why) => {
+      if (owner !== by) return;
       log(`[dock-room] back to the narrowed window: ${why}`);
-      stopDockRoom();
+      end();
       // The editor's box gets its inset back in the next render; wx reads the box on a resize.
       requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
     },
@@ -249,11 +294,12 @@ export function requestDockRoom(left: number, right: number) {
   running?.driver.request(left, right);
 }
 
-/** Back to inset mode: the editor is going away, or it stopped answering. */
-export function stopDockRoom() {
-  const was = running;
-  running = null;
-  was?.driver.stop();
-  was?.stop();
-  panelDock.setMode("inset");
+/**
+ * The editor `by` is going away: back to inset mode. Does nothing if the dock is another
+ * editor's by now.
+ */
+export function stopDockRoom(by: object) {
+  if (owner !== by) return;
+  owner = null;
+  end();
 }

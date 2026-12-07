@@ -1149,6 +1149,9 @@ export function WasmTool({
 
     // Fresh mount (or StrictMode re-run): re-arm the deferred starters.
     disposedRef.current = false;
+    // This mount's name for the docked panels' room (dock-room.ts): an answer that comes for
+    // a mount that is gone must not touch the next one's.
+    const dockOwner = {};
 
     const win = window as ToolWindow;
 
@@ -2306,9 +2309,9 @@ export function WasmTool({
         // Docked panels (overlay-system 0009): can this editor make room for them inside its
         // own layout, below its top toolbars? Asked once, here: the panels mount after
         // `ready`, so nothing is docked yet. No: the editor's box is narrowed, as before.
-        await settleDockRoom(win.Module as DockRoomModule | undefined, { log: append });
+        await settleDockRoom(win.Module as DockRoomModule | undefined, dockOwner, { log: append });
         if (disposedRef.current) {
-          stopDockRoom();
+          stopDockRoom(dockOwner);
           return;
         }
         // libs 0028 8.3: once the JS side has every symbol library's rows, let
@@ -2344,7 +2347,7 @@ export function WasmTool({
       // before creating anything after unmount.
       disposedRef.current = true;
       // The next editor is asked again whether it makes room for docked panels itself.
-      stopDockRoom();
+      stopDockRoom(dockOwner);
       // A consent dialog pending at unmount resolves false — the boot IIFE
       // bails without ever starting the download.
       consentResolveRef.current?.(false);

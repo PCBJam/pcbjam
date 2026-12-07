@@ -3,6 +3,7 @@ import { AlertTriangle, ChevronLeft, ChevronRight, Users, type LucideIcon } from
 import { useDraggablePanel } from "@/components/useDraggablePanel";
 import { Badge, Button, Tip } from "@pcbjam/ui";
 import { cn } from "@/lib/utils";
+import { SUB_W, placeOverlayMenu, type OverlayMenuPlace } from "./overlay-menu-place";
 
 /**
  * Unified overlay menu (collab-presence 0010): the single circular icon that
@@ -100,14 +101,10 @@ const FAB_SIZE = 36;
 const CloseOverlayMenu = React.createContext<() => void>(() => {});
 export const useCloseOverlayMenu = () => React.useContext(CloseOverlayMenu);
 
-/** The panel's width and the room a child menu needs beside it; narrower windows open it over the panel. */
-const PANEL_W = 288;
-const SUB_W = 256;
-
 interface SubMenuState {
   open: string | null;
   setOpen(id: string | null): void;
-  /** Where a child menu opens: beside the panel (toward the screen's center), or over it. */
+  /** Where a child menu opens: beside the panel, or over it (see overlay-menu-place.ts). */
   place: "left" | "right" | "over";
   /** The panel opens downward from the button: a child menu lines up with its row's top. */
   down: boolean;
@@ -272,15 +269,30 @@ export function OverlayMenu({
         right: "calc(12px + max(var(--drawing-right, 0px), var(--plugin-sidebar-offset, 0px)))",
         top: "calc(12px + var(--drawing-top, 0px))",
       };
-  // The panel opens toward the screen's center from wherever the FAB sits.
-  const onLeftHalf = pos ? pos.x < window.innerWidth / 2 : false;
-  const onTopHalf = pos ? pos.y < window.innerHeight / 2 : true;
-  const fits = window.innerWidth >= PANEL_W + SUB_W + 48;
+  // The panel opens toward the middle from wherever the button sits, as far as it fits there.
+  // Measured when the menu opens and when the window changes, before the menu is painted: the
+  // default anchor is the drawing area's corner, which a docked panel and KiCad's own panes
+  // can put anywhere across the window.
+  const [place, setPlace] = React.useState<OverlayMenuPlace>({ grow: "left", down: true, sub: "left" });
+  React.useLayoutEffect(() => {
+    if (!open) return;
+    const measure = () => {
+      const fab = rootRef.current;
+      if (!fab) return;
+      // The menu is clipped by the box it is placed in (the editor's root).
+      const bounds = (fab.offsetParent ?? document.documentElement).getBoundingClientRect();
+      const next = placeOverlayMenu(fab.getBoundingClientRect(), bounds);
+      setPlace((was) => (was.grow === next.grow && was.down === next.down && was.sub === next.sub ? was : next));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [open, pos]);
   const subMenu: SubMenuState = {
     open: sub,
     setOpen: setSub,
-    place: !fits ? "over" : onLeftHalf ? "right" : "left",
-    down: onTopHalf,
+    place: place.sub,
+    down: place.down,
   };
 
   return (
@@ -354,8 +366,8 @@ export function OverlayMenu({
             if (t.closest("button, a, [role=button]") && !t.closest("[data-overlay-sub]")) setSub(null);
           }}
           className={`absolute flex w-72 flex-col gap-2 rounded-xl bg-white/95 p-2 shadow-2xl ring-1 ring-inset ring-black/10 backdrop-blur-sm dark:bg-neutral-950/90 dark:ring-white/15 ${
-            onLeftHalf ? "left-0" : "right-0"
-          } ${onTopHalf ? "top-11" : "bottom-11"}`}
+            place.grow === "right" ? "left-0" : "right-0"
+          } ${place.down ? "top-11" : "bottom-11"}`}
         >
           <div className="flex items-center justify-between px-2 pt-0.5">
             <span className="text-[11px] font-semibold tracking-wide text-neutral-600 dark:text-white/70">

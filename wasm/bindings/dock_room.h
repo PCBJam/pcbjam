@@ -14,9 +14,13 @@
  *     left, right: the width of each docked side in px; 0 takes the placeholder away.
  *     { ok: true, left, right }: each side's rectangle { x, y, width, height } after the
  *       layout, in the coordinates of the element registry (px from the frame's top left
- *       corner), or null for a side without a placeholder.
- *     { ok: false }: this frame gets no placeholders (the caller narrows the frame instead).
+ *       corner), or null for a side that was asked for with width 0.
+ *     { ok: false }: this frame has no placeholders (the caller narrows the frame instead).
+ *       Also when a side that was asked for did not get its placeholder: the ones that did
+ *       are taken away again first.
  *   Module.kicadDockRoomState() -> JSON string   the same, plus every pane's place (tests)
+ *   Module.kicadDockRoomTestOuterPane( name, width ) -> JSON string   (tests) puts a pane of
+ *     KiCad's where a person can drag it: docked left, outside everything, `width` px wide
  *   window event "pcbjam:dock-rects", detail { left, right }: the rectangles changed without
  *     a call (the window was resized, a toolbar changed its height, a pane was moved).
  *
@@ -30,9 +34,12 @@
  * drawing area or share their column. In that case the layer is split in two: its top and
  * bottom panes and every pane of a higher layer move one layer out, its side panes stay,
  * and the placeholder takes the layer that became free on the sides. The order of KiCad's
- * panes on screen does not change. The panes that move are toolbars and the message panel:
- * their docks have a fixed size that wxAuiManager computes anew on every layout, so nothing
- * a person has sized is lost. This changes pane data at run time, not KiCad's source.
+ * panes on screen does not change. In KiCad's own layouts the panes that move are toolbars
+ * and the message panel, whose docks have a fixed size that wxAuiManager computes anew on
+ * every layout. A side pane that a person dragged to an outer layer and made wider or
+ * narrower moves too: wxAuiManager remembers a dock's size by its layer, so the remembered
+ * docks move out with their panes and keep their sizes (DOCKS_PEEK). This changes pane data
+ * at run time, not KiCad's source.
  *
  * A pane that a person drags to the window's outer edge gets a layer above the toolbars
  * from wxAuiManager. That is left alone: the page draws on the placeholder's measured
@@ -97,6 +104,7 @@ struct STATE
     std::string        published;            ///< the rectangles the page was told last
     int                updates = 0;          ///< layouts this file asked for (tests)
     int                splits = 0;           ///< times a layer had to be split (tests)
+    int                refused = 0;          ///< calls answered { ok: false } for a missing placeholder (tests)
     int                notified = 0;         ///< "pcbjam:dock-rects" events sent (tests)
 };
 
@@ -109,6 +117,16 @@ inline STATE& state()
 
 
 inline void queueNotify();
+
+
+/// wxAuiManager remembers each dock's size (what a person dragged it to) in a protected
+/// list, by direction, layer and row. A pointer to it, taken through a derived type (plain
+/// C++, no wx change). Only the layer of an entry is written, together with the layer of the
+/// panes in it: what loading a saved layout does to both.
+struct DOCKS_PEEK : public wxAuiManager
+{
+    static wxAuiDockInfoArray wxAuiManager::*docks() { return &DOCKS_PEEK::m_docks; }
+};
 
 
 /// The layer the placeholders belong to. Splits a layer of KiCad's panes when that is the
@@ -158,18 +176,37 @@ inline int placeholderLayer( wxAuiManager& aMgr, bool& aChanged )
     if( !shared )
         return topToolbarLayer;
 
+    // What moves one layer out: everything above the toolbar's layer, and of that layer
+    // itself what spans the window.
+    auto movesOut = [&]( int aDirection, int aLayer )
+                    {
+                        const bool acrossTheWindow =
+                                aDirection == wxAUI_DOCK_TOP || aDirection == wxAUI_DOCK_BOTTOM;
+
+                        return aLayer > topToolbarLayer || ( aLayer == topToolbarLayer && acrossTheWindow );
+                    };
+
     for( size_t i = 0; i < panes.GetCount(); ++i )
     {
         wxAuiPaneInfo& pane = panes.Item( i );
 
-        if( isPlaceholder( pane ) )
-            continue;
-
-        const bool acrossTheWindow =
-                pane.dock_direction == wxAUI_DOCK_TOP || pane.dock_direction == wxAUI_DOCK_BOTTOM;
-
-        if( pane.dock_layer > topToolbarLayer || ( pane.dock_layer == topToolbarLayer && acrossTheWindow ) )
+        if( !isPlaceholder( pane ) && movesOut( pane.dock_direction, pane.dock_layer ) )
             ++pane.dock_layer;
+    }
+
+    // The remembered docks move with their panes, or a pane in a layer that is new to
+    // wxAuiManager would get a dock of its default size. No two end up in one place: within
+    // a direction either every layer from the toolbar's on moves, or every layer above it.
+    // The layer that became free on the sides has no remembered dock (a placeholder's own is
+    // fixed: its size is computed anew on every layout).
+    wxAuiDockInfoArray& docks = aMgr.*DOCKS_PEEK::docks();
+
+    for( size_t i = 0; i < docks.GetCount(); ++i )
+    {
+        wxAuiDockInfo& dock = docks.Item( i );
+
+        if( movesOut( dock.dock_direction, dock.dock_layer ) )
+            ++dock.dock_layer;
     }
 
     ++state().splits;
@@ -421,37 +458,63 @@ inline std::string set( wxFrame* aFrame, int aLeft, int aRight )
     s.right.width = std::max( 0, aRight );
     s.inCall = true;
 
-    bool       changed = false;
-    const bool moved = place( aFrame, *mgr, changed );
+    // The pane data brought in line with the widths, and the frame laid out if that
+    // changed anything.
+    auto apply = [&]()
+                 {
+                     bool       changed = false;
+                     const bool moved = place( aFrame, *mgr, changed );
 
-    if( changed )
-    {
-        ++s.updates;
-        mgr->Update();
+                     if( !changed )
+                         return;
 
-        // A placeholder that was put into a dock wxAuiManager still remembers from the
-        // layout before (a pane a person had dragged there) inherits that dock's old
-        // thickness once: the dock only counts as fixed from this layout on.
-        auto isOff = []( const SIDE& aSide )
+                     ++s.updates;
+                     mgr->Update();
+
+                     // A placeholder that was put into a dock wxAuiManager still remembers
+                     // from the layout before (a pane a person had dragged there) inherits
+                     // that dock's old thickness once: the dock only counts as fixed from
+                     // this layout on.
+                     auto isOff = []( const SIDE& aSide )
+                                  {
+                                      const PCBJAM_DOCK_SPACER* window = aSide.window.get();
+
+                                      return aSide.width > 0 && window && window->IsShown()
+                                             && window->GetSize().x != aSide.width;
+                                  };
+
+                     if( moved && ( isOff( s.left ) || isOff( s.right ) ) )
                      {
-                         const PCBJAM_DOCK_SPACER* window = aSide.window.get();
+                         ++s.updates;
+                         mgr->Update();
+                     }
+                 };
 
-                         return aSide.width > 0 && window && window->IsShown()
-                                && window->GetSize().x != aSide.width;
-                     };
-
-        if( moved && ( isOff( s.left ) || isOff( s.right ) ) )
-        {
-            ++s.updates;
-            mgr->Update();
-        }
-    }
-
-    s.inCall = false;
+    apply();
 
     nlohmann::json out = rects();
 
+    // A side that was asked for and has no placeholder (its pane could not be added): the
+    // page must not draw a panel where no room was made for it. This frame goes without
+    // placeholders, also the side that did get one, and the page narrows the frame instead.
+    const bool missing = ( s.left.width > 0 && out["left"].is_null() )
+                         || ( s.right.width > 0 && out["right"].is_null() );
+
+    if( missing )
+    {
+        ++s.refused;
+        s.left.width = 0;
+        s.right.width = 0;
+        apply();
+        out = rects();
+    }
+
+    s.inCall = false;
     s.published = out.dump();
+
+    if( missing )
+        return R"({"ok":false})";
+
     out["ok"] = true;
     return out.dump();
 }
@@ -471,6 +534,7 @@ inline std::string describe( wxFrame* aFrame )
     out["ok"] = true;
     out["updates"] = s.updates;
     out["splits"] = s.splits;
+    out["refused"] = s.refused;
     out["notified"] = s.notified;
     out["panes"] = nlohmann::json::array();
 
@@ -502,6 +566,46 @@ inline std::string describe( wxFrame* aFrame )
     }
 
     return out.dump();
+}
+
+
+/// kicadDockRoomTestOuterPane() (tests): what a person does who drags a pane of KiCad's to
+/// the frame's left edge and then drags the pane's edge: the pane gets a layer outside
+/// everything the frame has, in a dock `aWidth` px wide. Answers describe().
+inline std::string testOuterPane( wxFrame* aFrame, const std::string& aName, int aWidth )
+{
+    wxAuiManager* mgr = aFrame ? wxAuiManager::GetManager( aFrame ) : nullptr;
+
+    if( !mgr || aWidth <= 0 )
+        return R"({"ok":false})";
+
+    wxAuiPaneInfo& pane = mgr->GetPane( wxString::FromUTF8( aName ) );
+
+    if( !pane.IsOk() || isPlaceholder( pane ) )
+        return R"({"ok":false})";
+
+    wxAuiPaneInfoArray& panes = mgr->GetAllPanes();
+    int                 layer = 0;
+
+    for( size_t i = 0; i < panes.GetCount(); ++i )
+        layer = std::max( layer, panes.Item( i ).dock_layer );
+
+    ++layer;
+    pane.Dock().Left().Layer( layer ).Row( 0 ).Position( 0 ).Show();
+    mgr->Update(); // makes the pane's dock
+
+    wxAuiDockInfoArray& docks = mgr->*DOCKS_PEEK::docks();
+
+    for( size_t i = 0; i < docks.GetCount(); ++i )
+    {
+        wxAuiDockInfo& dock = docks.Item( i );
+
+        if( dock.dock_direction == wxAUI_DOCK_LEFT && dock.dock_layer == layer )
+            dock.size = aWidth; // what dragging the dock's edge writes
+    }
+
+    mgr->Update();
+    return describe( aFrame );
 }
 
 } // namespace pcbjam_dock_room

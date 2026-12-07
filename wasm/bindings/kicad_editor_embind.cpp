@@ -999,6 +999,13 @@ static std::string kicadDockRoomState()
     return pcbjam_dock_room::describe( viewerLayoutFrame() );
 }
 
+/// Test only: a pane of KiCad's docked left outside everything, in a dock of a given width
+/// (what a person's drag does), to check that making room for a docked panel keeps it.
+static std::string kicadDockRoomTestOuterPane( const std::string& aName, int aWidth )
+{
+    return pcbjam_dock_room::testOuterPane( viewerLayoutFrame(), aName, aWidth );
+}
+
 /// 1: the engine reports blocked actions ({ type: "blocked" } editor events) and
 /// puts the viewer layout back after a toolbar rebuild.
 static int kicadViewerLayoutVersion()
@@ -1682,6 +1689,7 @@ EMSCRIPTEN_BINDINGS(kicad_editor) {
     function("kicadViewerLayoutState", &kicadViewerLayoutState);
     function("kicadSetDockRoom", &kicadSetDockRoom);
     function("kicadDockRoomState", &kicadDockRoomState);
+    function("kicadDockRoomTestOuterPane", &kicadDockRoomTestOuterPane);
     function("kicadViewerLayoutVersion", &kicadViewerLayoutVersion);
     function("kicadViewerLayoutTest", &kicadViewerLayoutTest);
 
