@@ -99,7 +99,8 @@ void syncApiSetting()
 // like to have, not the size the window leaves them: a toolbar longer than the window runs
 // out of it and loses its arrow for the tools that do not fit. So a second step, queued
 // behind the first, lays the open frames out again, the way KiCad itself does after it
-// rebuilt the toolbars for changed settings (Layout and a size event).
+// rebuilt the toolbars for changed settings (Layout and a size event). The arrow itself is
+// kept by wasm/bindings/toolbar_overflow.h, which repairs its slot on the next idle pass.
 void announceChange()
 {
     if( !wxTheApp )

@@ -127,4 +127,62 @@ test.describe('pcbnew: DOM-port scrollbar + context menu', () => {
       'no page errors during the context-menu flow',
     ).toHaveLength(0);
   });
+
+  test('a pick from the canvas menu runs its command, and wx forgets the menu once it has closed', async ({ page }) => {
+    await waitForEditorReady(page);
+
+    // KiCad pops up a copy of its menu and deletes it right after (TOOL_MANAGER), and every
+    // window's destructor reads wx's "the popup menu that is open" pointer. So the port must
+    // clear it when the menu has closed, picked or dismissed (wxWindowWasm::DoPopupMenu),
+    // and until then the pick must still find the frame.
+    const popupHeld = () =>
+      page.evaluate(
+        () =>
+          JSON.parse(
+            (window as unknown as { Module: { kicadToolbarOverflowState: () => string } }).Module.kicadToolbarOverflowState(),
+          ).popupHeld as boolean,
+      );
+    // What the zoom selector in the second toolbar row shows.
+    const zoom = () =>
+      page.evaluate(
+        () =>
+          Array.from(document.querySelectorAll('select'))
+            .map((s) => s.selectedOptions[0]?.textContent ?? '')
+            .find((t) => /^Zoom /.test(t)) ?? null,
+      );
+    const subLabels = async () =>
+      (await findRenderedByType(page, 'menuitem')).filter((i) => i.parentId.startsWith('popupmenu:sub:')).map((i) => i.label);
+
+    const box = await getGlBox(page);
+    const x = Math.round(box.x + box.width * 0.5);
+    const y = Math.round(box.y + box.height * 0.5);
+    const openMenu = async (dx = 0) => {
+      await page.mouse.click(x + dx, y, { button: 'right' });
+      await expect
+        .poll(() => popupLabels(page), { timeout: 15000, message: 'the canvas right-click opens the menu' })
+        .toEqual(expect.arrayContaining(['Zoom', 'Grid']));
+    };
+
+    // The Zoom submenu lists zoom levels; the selector shows the one in use.
+    const before = await zoom();
+    expect(before, 'the zoom selector shows the zoom').toMatch(/^Zoom /);
+    expect(before, 'not at the level picked below yet').not.toMatch(/^Zoom 5\.00/);
+
+    await openMenu();
+    expect(await popupHeld(), 'wx knows the open menu').toBe(true);
+    expect(await clickMenuItem(page, 'Zoom')).toBe(true);
+    await expect.poll(subLabels, { timeout: 5000 }).toEqual(expect.arrayContaining(['Zoom: 5.00']));
+    expect(await clickMenuItem(page, 'Zoom: 5.00')).toBe(true);
+
+    await expect.poll(zoom, { timeout: 15000, message: 'the level picked from the menu is in use' }).toMatch(/^Zoom 5\.00/);
+    await expect.poll(() => popupLabels(page), { timeout: 5000 }).toEqual([]);
+    await expect.poll(popupHeld, { timeout: 5000, message: 'wx forgot the menu after the pick' }).toBe(false);
+
+    // Somewhere else: a second right-click on the same spot within half a second is a
+    // double-click (wxwidgets/src/wasm/mouse.cpp), which opens no menu, as on the desktop.
+    await openMenu(80);
+    await page.keyboard.press('Escape');
+    await expect.poll(() => popupLabels(page), { timeout: 5000 }).toEqual([]);
+    await expect.poll(popupHeld, { timeout: 5000, message: 'wx forgot the dismissed menu' }).toBe(false);
+  });
 });

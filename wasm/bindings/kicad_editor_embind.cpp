@@ -59,6 +59,7 @@
 #include "plugin_edits.h"
 #include "timer_park.h"
 #include "dock_room.h"
+#include "toolbar_overflow.h"
 
 using namespace emscripten;
 
@@ -934,6 +935,9 @@ static bool kicadSetViewerLayout()
 /// pcbjam_editor_events.h). Strong definition of the weak hook.
 extern "C" void pcbjam_toolbars_recreated( wxWindow* aFrame )
 {
+    // Every frame, every session: its toolbars keep KiCad's overflow arrow (toolbar_overflow.h).
+    pcbjam_toolbar_overflow::watch( dynamic_cast<wxFrame*>( aFrame ) );
+
     // Every session: the room for the page's docked panels stays where it belongs (a
     // viewer layout checks it again in its own repair below).
     pcbjam_dock_room::recheckAndLayOut( dynamic_cast<wxFrame*>( aFrame ) );
@@ -1004,6 +1008,13 @@ static std::string kicadDockRoomState()
 static std::string kicadDockRoomTestOuterPane( const std::string& aName, int aWidth )
 {
     return pcbjam_dock_room::testOuterPane( viewerLayoutFrame(), aName, aWidth );
+}
+
+/// Every watched frame's toolbars: arrow on, its slot, its rectangle, the cut tools, and the
+/// overflow repair's counters (toolbar_overflow.h). For tests.
+static std::string kicadToolbarOverflowState()
+{
+    return pcbjam_toolbar_overflow::describe();
 }
 
 /// 1: the engine reports blocked actions ({ type: "blocked" } editor events) and
@@ -1690,6 +1701,7 @@ EMSCRIPTEN_BINDINGS(kicad_editor) {
     function("kicadSetDockRoom", &kicadSetDockRoom);
     function("kicadDockRoomState", &kicadDockRoomState);
     function("kicadDockRoomTestOuterPane", &kicadDockRoomTestOuterPane);
+    function("kicadToolbarOverflowState", &kicadToolbarOverflowState);
     function("kicadViewerLayoutVersion", &kicadViewerLayoutVersion);
     function("kicadViewerLayoutTest", &kicadViewerLayoutTest);
 
