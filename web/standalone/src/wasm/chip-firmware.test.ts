@@ -7,9 +7,12 @@ import {
   chipFirmwares, clockingCrystals, firmwareExtension, firmwareName, firmwareProblem, giveFirmware, giveSetting, symbolText, withFirmware, withSetting, type GiveFirmware,
 } from "./chip-firmware";
 import type { SaveOutcome } from "./save-flow";
+import { ESP32C3, mergedImage, programAlone } from "./test-utils/esp-images";
 
 // The header of a real ESP32-C3 image, and a file of words with a firmware's name.
 const IMAGE = Uint8Array.from("e903022f10bf3c40ee0000000500000000ffff0000000001".match(/../g)!.map((h) => parseInt(h, 16)));
+// ... and a whole merged image of an ESP32-C3: boot loader, partition table, program at 0x10000
+const MERGED = mergedImage();
 const WORDS = new TextEncoder().encode("just words, long enough to fill a header");
 // The start of an Arduino sketch built for an Uno, as Intel HEX text, and its end record.
 const SKETCH = new TextEncoder().encode(":100000000C945C000C946E000C946E000C946E00CA\r\n:100010000C946E000C946E000C946E000C946E00A8\r\n:00000001FF\r\n");
@@ -95,7 +98,7 @@ describe("a firmware that is a program as Intel HEX text (an Arduino board's)", 
     expect(firmwareProblem(SKETCH.length, SKETCH, undefined, ".hex")).toBeNull();
     expect(firmwareProblem(WORDS.length, WORDS, "atmega328p", ".hex"))
       .toBe("it is not an Intel HEX file (.hex). The file the Arduino IDE writes is needed: Sketch > Export Compiled Binary");
-    expect(firmwareProblem(IMAGE.length, IMAGE, "atmega328p", ".hex")).toMatch(/^it is not an Intel HEX file/);
+    expect(firmwareProblem(MERGED.length, IMAGE, "atmega328p", ".hex")).toMatch(/^it is not an Intel HEX file/);
     const damaged = new TextEncoder().encode(new TextDecoder().decode(SKETCH).replace("CA", "CB"));
     expect(firmwareProblem(damaged.length, damaged, "atmega328p", ".hex")).toBe("a line of the HEX file is damaged (its checksum is wrong)");
     const cut = SKETCH.subarray(0, 45);
@@ -108,6 +111,12 @@ describe("a firmware that is a program as Intel HEX text (an Arduino board's)", 
     const large = new TextEncoder().encode(":020000040000FA\n:01800000007F\n:00000001FF\n");
     expect(firmwareProblem(large.length, large, "atmega328p", ".hex"))
       .toBe("it holds 33 kB of program and the board's chip has room for 32 kB: it was built for another board");
+    // the ATmega168 of a Nano 2.x holds 16 kB: a byte at 16 kB is one too many, a byte below it fits
+    const over = new TextEncoder().encode(":020000040000FA\n:0140000000BF\n:00000001FF\n");
+    expect(firmwareProblem(over.length, over, "atmega168", ".hex"))
+      .toBe("it holds 17 kB of program and the board's chip has room for 16 kB: it was built for another board");
+    const fits = new TextEncoder().encode(":020000040000FA\n:013FFF0000C1\n:00000001FF\n");
+    expect(firmwareProblem(fits.length, fits, "atmega168", ".hex")).toBeNull();
     // a chip this page has no number for is left to its adapter
     expect(firmwareProblem(large.length, large, "atmega2560", ".hex")).toBeNull();
   });
@@ -115,7 +124,7 @@ describe("a firmware that is a program as Intel HEX text (an Arduino board's)", 
 
 describe("firmwareProblem", () => {
   it("takes an ESP32 image and says why another file is not one", () => {
-    expect(firmwareProblem(IMAGE.length, IMAGE)).toBeNull();
+    expect(firmwareProblem(MERGED.length, IMAGE)).toBeNull();
     expect(firmwareProblem(WORDS.length, WORDS)).toMatch(/does not start like an ESP32 firmware image/);
     expect(firmwareProblem(3, IMAGE.subarray(0, 3))).toMatch(/does not start like/);
     expect(firmwareProblem(16 * 1024 * 1024, IMAGE)).toBeNull();
@@ -125,21 +134,28 @@ describe("firmwareProblem", () => {
   it("takes an image built for the chip and says which chip another one was built for", () => {
     // IMAGE is an ESP32-C3's; the number of the chip is in bytes 12 and 13
     const builtFor = (low: number, high = 0) => Uint8Array.from(IMAGE, (b, i) => (i === 12 ? low : i === 13 ? high : b));
-    expect(firmwareProblem(IMAGE.length, IMAGE, "esp32c3")).toBeNull();
-    expect(firmwareProblem(IMAGE.length, IMAGE, "esp32s3")).toBe("it was built for the ESP32-C3, and this chip is an ESP32-S3");
+    expect(firmwareProblem(MERGED.length, IMAGE, "esp32c3")).toBeNull();
+    expect(firmwareProblem(MERGED.length, IMAGE, "esp32s3")).toBe("it was built for the ESP32-C3, and this chip is an ESP32-S3");
     // the program alone, which a build writes next to the merged image: the same first byte, the same chip
-    const alone = new Uint8Array(40);
-    alone.set(IMAGE);
-    alone.set([0x32, 0x54, 0xcd, 0xab], 32);
+    const alone = programAlone("blink", ESP32C3);
     expect(firmwareProblem(alone.length, alone, "esp32c3")).toMatch(/^it holds the program alone, without the bootloader\. The merged image is needed/);
-    expect(firmwareProblem(IMAGE.length, builtFor(0x09), "esp32c3")).toBe("it was built for the ESP32-S3, and this chip is an ESP32-C3");
-    expect(firmwareProblem(IMAGE.length, builtFor(0x09), "esp32s3")).toBeNull();
-    expect(firmwareProblem(IMAGE.length, builtFor(0x34, 0x12), "esp32c3")).toBe("it was built for another chip (number 0x1234), and this chip is an ESP32-C3");
+    // ... which a board that carries its boot loader takes (the Arduino Nano ESP32)
+    expect(firmwareProblem(alone.length, alone, "esp32c3", ".bin", true)).toBeNull();
+    expect(firmwareProblem(MERGED.length, builtFor(0x09), "esp32c3", ".bin", true)).toBe("it was built for the ESP32-S3, and this chip is an ESP32-C3");
+    expect(firmwareProblem(MERGED.length, builtFor(0x09), "esp32c3")).toBe("it was built for the ESP32-S3, and this chip is an ESP32-C3");
+    expect(firmwareProblem(MERGED.length, builtFor(0x09), "esp32s3")).toBeNull();
+    expect(firmwareProblem(MERGED.length, builtFor(0x34, 0x12), "esp32c3")).toBe("it was built for another chip (number 0x1234), and this chip is an ESP32-C3");
     // a part that does not say which chip it is, or names one this list does not have: its emulator decides
-    expect(firmwareProblem(IMAGE.length, builtFor(0x09))).toBeNull();
-    expect(firmwareProblem(IMAGE.length, builtFor(0x09), "some-other-chip")).toBeNull();
+    expect(firmwareProblem(MERGED.length, builtFor(0x09))).toBeNull();
+    expect(firmwareProblem(MERGED.length, builtFor(0x09), "some-other-chip")).toBeNull();
     // a file that is no image is said to be that, whatever the chip
     expect(firmwareProblem(WORDS.length, WORDS, "esp32c3")).toMatch(/does not start like/);
+    // a file as short as a boot loader holds no program: the IDE's .ino.bootloader.bin, picked by mistake
+    expect(firmwareProblem(15104, IMAGE, "esp32c3")).toMatch(/^it holds a boot loader and no program \(the Arduino IDE writes the boot loader beside the sketch, as \.ino\.bootloader\.bin\)\. The merged image is needed/);
+    expect(firmwareProblem(15104, IMAGE, "esp32c3", ".bin", true)).toMatch(/^it holds a boot loader and no program .*\. The file the Arduino IDE exports is needed/);
+    expect(firmwareProblem(0x10000 + 24, IMAGE, "esp32c3")).toMatch(/^it holds a boot loader and no program/);
+    // longer: its first bytes alone say nothing more (the whole file is checked as it is picked, below)
+    expect(firmwareProblem(0x10000 + 25, IMAGE, "esp32c3")).toBeNull();
   });
 });
 
@@ -194,7 +210,7 @@ describe("symbolText", () => {
 });
 
 describe("giveFirmware", () => {
-  const file = (name: string, bytes: Uint8Array = IMAGE): GiveFirmware["file"] => ({ name, size: bytes.length, arrayBuffer: async () => bytes.slice().buffer });
+  const file = (name: string, bytes: Uint8Array = MERGED): GiveFirmware["file"] => ({ name, size: bytes.length, arrayBuffer: async () => bytes.slice().buffer });
   const setup = (over: Partial<GiveFirmware> = {}) => {
     const save = vi.fn(async (_path: string, _bytes: Uint8Array): Promise<SaveOutcome> => ({ kind: "committed" }));
     const edit = vi.fn(async (_request: EditRequest): Promise<unknown> => ({ status: "applied" }));
@@ -207,7 +223,7 @@ describe("giveFirmware", () => {
     await expect(giveFirmware(options)).resolves.toBe("blink.bin");
     expect(save).toHaveBeenCalledTimes(1);
     expect(save.mock.calls[0]![0]).toBe("blink.bin");
-    expect([...save.mock.calls[0]![1]]).toEqual([...IMAGE]);
+    expect([...save.mock.calls[0]![1]]).toEqual([...MERGED]);
     expect(edit).toHaveBeenCalledTimes(1);
     const request = edit.mock.calls[0]![0];
     expect(request.label).toBe("Firmware of U1");
@@ -237,6 +253,22 @@ describe("giveFirmware", () => {
       [file("Blink.ino.hex", SKETCH), `"Blink.ino.hex" is not a firmware file for U1: its name has to end in .bin`],
       [file("words.bin", WORDS), /^"words\.bin" is not taken: it does not start like an ESP32 firmware image/],
       [{ ...file("huge.bin"), size: 16 * 1024 * 1024 + 1 }, /^"huge\.bin" is not taken: it is larger than 16 MB/],
+    ] as const) {
+      const { save, edit, options } = setup({ file: picked });
+      await expect(giveFirmware(options)).rejects.toThrow(said);
+      expect(save).not.toHaveBeenCalled();
+      expect(edit).not.toHaveBeenCalled();
+    }
+  });
+
+  it("stores nothing, and keeps the firmware the chip has, when the image is cut short, damaged or holds no program", async () => {
+    const erased = MERGED.slice().fill(0xff, 0x10000);
+    const damaged = MERGED.slice();
+    damaged[0x10000 + 41] = damaged[0x10000 + 41]! ^ 0x01;
+    for (const [picked, said] of [
+      [file("firmware.bin", MERGED.subarray(0, MERGED.length - 10)), /^"firmware\.bin" is not taken: it is cut short: the file ends inside its program/],
+      [file("firmware.bin", damaged), /^"firmware\.bin" is not taken: it is damaged: the checksum of its program does not match its bytes/],
+      [file("firmware.bin", erased), /^"firmware\.bin" is not taken: it holds a boot loader and a partition table, and no program where the table puts one/],
     ] as const) {
       const { save, edit, options } = setup({ file: picked });
       await expect(giveFirmware(options)).rejects.toThrow(said);
@@ -328,6 +360,20 @@ describe("chipFirmwares", () => {
         matches: [matched(U1, "U1", "chip")],
       });
       expect(chips.get(U1)?.chip).toBe(chip);
+    }
+  });
+
+  it("says when a part takes an ESP32 program alone: it names its board's boot loader and partition table", async () => {
+    const files = { "rom.elf": "rom.elf", "bootloader.bin": "boot.bin", "partitions.bin": "table.bin" };
+    const board = { settings: [FIRMWARE], digital: { kind: "emulator", emulator: "esp32sim", chip: "esp32s3", files } };
+    const module = { settings: [FIRMWARE], digital: { kind: "emulator", emulator: "esp32sim", chip: "esp32s3", files: { "rom.elf": "rom.elf" } } };
+    for (const [described, takes] of [[board, true], [module, undefined]] as const) {
+      const chips = await chipFirmwares({
+        library: { ...library, text: async () => JSON.stringify(described) } as unknown as SimLibrary,
+        symbols: [sym(U1, "U1")],
+        matches: [matched(U1, "U1", "chip")],
+      });
+      expect(chips.get(U1)?.takesProgram).toBe(takes);
     }
   });
 

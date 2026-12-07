@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { IndexEmulator, PartManifest, PlacedPart, PreparedRun } from "@pcbjam/shared/sim-library";
 import { chipParts, FIRMWARE_SETTING, jitHostScript, libraryScript, packPart, type ChipPartsOptions } from "./chip-parts";
+import { ESP32C3, ESP32S3, espImage, mergedImage, programAlone, programTable } from "./test-utils/esp-images";
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
 
@@ -48,12 +49,10 @@ const placed = (ref: string, connected: string[], firmware = "firmware.bin", fro
   settings: { [FIRMWARE_SETTING]: { value: firmware, from } } as PlacedPart["settings"],
 });
 
-// The start of an ESP32-C3 image as a merged file has it (the bootloader's header), with a
-// byte of its own at the end.
-const esp = (tag: number, chip = 0x05): Uint8Array => {
-  const bytes = new Uint8Array(40);
-  bytes.set([0xe9, 3, 2, 0x2f]);
-  bytes[12] = chip;
+// A whole merged image of an ESP32-C3 (or of `chip`), with a byte of its own at 39 (in the
+// boot loader's padding, which no checksum covers).
+const esp = (tag: number, chip = ESP32C3): Uint8Array => {
+  const bytes = mergedImage({ chip });
   bytes[39] = tag;
   return bytes;
 };
@@ -224,8 +223,7 @@ describe("chipParts", () => {
     const one = run([placed("U1", [])]);
     const opts = { library: library(), scriptUrl: () => "blob:x" };
     // the program alone, as a build writes it next to the merged image: a chip crashes on it without end
-    const alone = esp(1);
-    alone.set([0x32, 0x54, 0xcd, 0xab], 32);
+    const alone = programAlone("blink", ESP32C3);
     await expect(chipParts(one, { ...opts, readFile: async () => alone })).rejects.toThrow(
       'U1: the firmware file "firmware.bin" cannot run: it holds the program alone, without the bootloader. The merged image is needed',
     );
@@ -236,6 +234,11 @@ describe("chipParts", () => {
     // no image at all
     await expect(chipParts(one, { ...opts, readFile: async () => new Uint8Array(64) })).rejects.toThrow(
       'U1: the firmware file "firmware.bin" cannot run: it does not start like an ESP32 firmware image',
+    );
+    // a merged image cut short, which came into the project past the chip's line (an upload on the project's page)
+    const merged = esp(1);
+    await expect(chipParts(one, { ...opts, readFile: async () => merged.subarray(0, merged.length - 10) })).rejects.toThrow(
+      'U1: the firmware file "firmware.bin" cannot run: it is cut short: the file ends inside its program',
     );
   });
 
@@ -272,5 +275,75 @@ describe("chipParts", () => {
     const other: PartManifest = { ...CHIP, digital: { ...(CHIP.digital as object), emulator: "other-emu" } as PartManifest["digital"] };
     await expect(chipParts(run([placed("U1", [])], other), { ...opts, library: library([{ ...EMULATOR, id: "other-emu" }]), readFile: async () => new Uint8Array(1) }))
       .rejects.toThrow('its emulator "other-emu" is not known here');
+  });
+});
+
+describe("chipParts: a board that carries its boot loader and partition table (the Arduino Nano ESP32)", () => {
+  const S3_EMULATOR: IndexEmulator = {
+    ...EMULATOR, files: [...EMULATOR.files, file("esp32s3_rev0_rom.elf"), file("nano-boot.bin"), file("nano-table.bin")],
+  };
+  const NANO: PartManifest = {
+    schema: 1, id: "arduino-nano-esp32", version: 1, title: "Arduino Nano ESP32",
+    fits: [{ symbol: "MCU_Module:Arduino_Nano_ESP32" }],
+    pins: ["RESET", "VUSB", "P3V3", "VSS", "D2", "D13"], supplies: ["VUSB", "P3V3"], powered: ["VSS"],
+    analog: { file: "model.lib", subckt: "PJ_ARDUINO_NANO_ESP32" },
+    settings: [{ name: FIRMWARE_SETTING, default: "firmware.bin", accept: "^[A-Za-z0-9_.+-]+\\.bin$" }],
+    digital: {
+      kind: "emulator", emulator: "esp32sim", chip: "esp32s3", cores: 2, orderParam: "IRR", pads: { D2: 5, D13: 48 }, enable: "RESET", taps: ["D2"],
+      files: { "rom.elf": "esp32s3_rev0_rom.elf", "bootloader.bin": "nano-boot.bin", "partitions.bin": "nano-table.bin" },
+      console: "usb",
+    },
+  };
+  const board = (ref: string): PlacedPart => ({ ...placed(ref, ["D13"]), partId: NANO.id });
+  // an S3's program alone, as a build writes it
+  const program = (body: string): Uint8Array => programAlone(body, ESP32S3);
+  const BOOT = espImage({ chip: ESP32S3 });
+  const TABLE = programTable();
+  const lib = () => {
+    const l = library([S3_EMULATOR]);
+    l.emulatorFile.mockImplementation(async (_id: string, name: string) =>
+      (name === "jit.mjs" ? utf8(JIT) : name === "nano-boot.bin" ? BOOT : name === "nano-table.bin" ? TABLE : new Uint8Array([1, 2, 3, 4])));
+    return l;
+  };
+
+  it("puts the program alone together with them, and gives the adapter neither", async () => {
+    const l = lib();
+    const sketch = program("blink");
+    const parts = await chipParts(run([board("U1")], NANO), { library: l, readFile: async () => sketch, scriptUrl: () => "blob:x" });
+    const got = unpack(parts[0]!.bytes);
+    const image = got.blobs["firmware.bin"]!;
+    expect(image.subarray(0, BOOT.length)).toEqual(BOOT);
+    expect(image[BOOT.length]).toBe(0xff);
+    expect(image.subarray(0x8000, 0x8000 + TABLE.length)).toEqual(TABLE);
+    expect([...image.subarray(0x10000)]).toEqual([...sketch]);
+    expect(Object.keys(got.blobs)).toEqual(["emulator.wasm", "rom.elf", "firmware.bin"]);
+    expect(l.emulatorFile.mock.calls.map((c) => c[1]).sort()).toEqual(["esp32s3_rev0_rom.elf", "esp32sim.wasm", "jit.mjs", "nano-boot.bin", "nano-table.bin"]);
+    expect(got.config.notes).toBeUndefined();
+    // the board's console: what is typed goes to its USB port alone
+    expect(got.config.console).toBe("usb");
+  });
+
+  it("says at Play that a program larger than the board's space for it cannot run", async () => {
+    const l = lib();
+    // a partition table that gives the program 64 bytes at 0x10000
+    const table = programTable(64);
+    l.emulatorFile.mockImplementation(async (_id: string, name: string) =>
+      (name === "jit.mjs" ? utf8(JIT) : name === "nano-boot.bin" ? BOOT : name === "nano-table.bin" ? table : new Uint8Array([1, 2, 3, 4])));
+    await expect(chipParts(run([board("U1")], NANO), { library: l, readFile: async () => program("x".repeat(100)), scriptUrl: () => "blob:x" })).rejects.toThrow(
+      /^U1: the firmware file "firmware\.bin" cannot run: the program is 176 bytes, and the board has 64 bytes for it\. Choose the file/,
+    );
+  });
+
+  it("runs a merged image as it is", async () => {
+    const merged = esp(1, ESP32S3);
+    const parts = await chipParts(run([board("U1")], NANO), { library: lib(), readFile: async () => merged, scriptUrl: () => "blob:x" });
+    expect([...unpack(parts[0]!.bytes).blobs["firmware.bin"]!]).toEqual([...merged]);
+  });
+
+  it("tells the user once a program's Serial is TinyUSB's, which the simulation cannot show", async () => {
+    const parts = await chipParts(run([board("U1")], NANO), { library: lib(), readFile: async () => program("x ARDUINO_USB_CDC_EVENTS x"), scriptUrl: () => "blob:x" });
+    const notes = unpack(parts[0]!.bytes).config.notes as string[];
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatch(/^it has a serial port on the chip's USB-OTG port, through TinyUSB .* Where that port is its Serial \(on a Nano ESP32 in that mode\), .* Tools > USB Mode > "Debug mode \(Hardware CDC\)" on a Nano ESP32/);
   });
 });

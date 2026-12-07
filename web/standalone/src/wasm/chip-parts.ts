@@ -13,8 +13,10 @@
 //     program, and what the chip needs besides (its ROM, named by the part)
 //   - the firmware is a file of the project. Which one, says the chip's setting "firmware"
 //     (the part gives the name a chip without the setting looks for). Two chips can name
-//     the same file or two files. An ESP32's is its flash image and goes on as it is; an
-//     AVR chip's is Intel HEX text, which is read here into the program's bytes
+//     the same file or two files. An ESP32's is its flash image and goes on as it is, or,
+//     on a board that carries its boot loader and partition table (the Arduino Nano ESP32),
+//     the program alone, which is put together with them here; an AVR chip's is Intel HEX
+//     text, which is read here into the program's bytes
 //   - what the adapter must know about the chip (its pads, which of them are wired) comes
 //     from the part's description and the netlist step
 //
@@ -22,7 +24,9 @@
 // this app. It is fetched with the emulator, wrapped so that it leaves what it defines in
 // one place, and loaded in the simulation thread by its address.
 import type { DigitalEmulator, IndexEmulator, PlacedPart, PreparedRun, SimLibrary } from "@pcbjam/shared/sim-library";
-import { imageProblem } from "./esp-image";
+import {
+  BOOT_LOADER, PARTITION_TABLE, TINYUSB_SERIAL_NOTICE, imageProblem, isProgramAlone, joinProgram, takesProgramAlone, usesTinyUsbSerial,
+} from "./esp-image";
 import { programProblem, readIntelHex } from "./intel-hex";
 
 /** The setting of a chip part that names its firmware file in the project. */
@@ -37,11 +41,22 @@ interface EmulatorKind {
   /** Whether the emulator is a WebAssembly program that its JavaScript loads. */
   program: boolean;
   /** The firmware file as the adapter takes it, for this chip. Throws with words for the user when the file is not one. */
-  firmware: (file: Uint8Array, chip: string) => Uint8Array;
+  firmware: (file: Uint8Array, digital: DigitalEmulator) => Uint8Array;
+  /**
+   * With the files of the emulator the part names: the firmware as the chip starts from it,
+   * the files the adapter gets, and what the user is told about the firmware at Play.
+   */
+  place?: (firmware: Uint8Array, files: Record<string, Uint8Array>) => Placed;
+}
+
+interface Placed {
+  firmware: Uint8Array;
+  files: Record<string, Uint8Array>;
+  notes: string[];
 }
 
 /** An AVR chip's program from its file: Intel HEX text, read into the bytes of the chip's program memory. */
-function avrProgram(file: Uint8Array, chip: string): Uint8Array {
+function avrProgram(file: Uint8Array, { chip }: DigitalEmulator): Uint8Array {
   const program = readIntelHex(new TextDecoder().decode(file));
   const problem = programProblem(program, chip);
   if (problem) throw new Error(problem);
@@ -49,18 +64,30 @@ function avrProgram(file: Uint8Array, chip: string): Uint8Array {
 }
 
 /**
- * An ESP32's flash from its file: the merged image as it is. A file the chip would not
- * start from is refused here too: it can come into the project past the chip's line of
- * the parts list (an upload on the project's page, an imported zip).
+ * An ESP32's flash from its file: the merged image as it is (a program alone is put
+ * together later, in `espPlace`). A file the chip would not start from is refused here
+ * too: it can come into the project past the chip's line of the parts list (an upload on
+ * the project's page, an imported zip).
  */
-function espImage(file: Uint8Array, chip: string): Uint8Array {
-  const problem = imageProblem(file, chip);
+function espImage(file: Uint8Array, { chip, files }: DigitalEmulator): Uint8Array {
+  const problem = imageProblem(file, chip, takesProgramAlone(files), file.length);
   if (problem) throw new Error(problem);
   return file;
 }
 
+/**
+ * A program alone, put together with the board's boot loader and partition table, which
+ * the adapter then does not need; and the notice for a firmware whose Serial the emulator
+ * cannot connect to (TinyUSB's, on the S3's USB-OTG port, which is its Serial in the IDE's Normal mode).
+ */
+function espPlace(firmware: Uint8Array, files: Record<string, Uint8Array>): Placed {
+  const { [BOOT_LOADER]: bootloader, [PARTITION_TABLE]: partitions, ...rest } = files;
+  const image = isProgramAlone(firmware) && bootloader && partitions ? joinProgram(firmware, bootloader, partitions) : firmware;
+  return { firmware: image, files: rest, notes: usesTinyUsbSerial(firmware) ? [TINYUSB_SERIAL_NOTICE] : [] };
+}
+
 const KINDS: Record<string, EmulatorKind> = {
-  esp32sim: { adapter: "esp32sim", script: jitHostScript, program: true, firmware: espImage },
+  esp32sim: { adapter: "esp32sim", script: jitHostScript, program: true, firmware: espImage, place: espPlace },
   avr8js: { adapter: "avr8js", script: (text, key) => libraryScript(text, key, "avr8js"), program: false, firmware: avrProgram },
 };
 
@@ -201,7 +228,7 @@ export async function chipParts(run: Run, { library, readFile, canChoose = true,
     else if (!file.length) problems.push(`${chip.ref}: the firmware file "${name}" is empty`);
     let firmware: Uint8Array | null = null;
     if (file?.length) {
-      try { firmware = kind.firmware(file, digital.chip); } catch (e) { problems.push(`${chip.ref}: the firmware file "${name}" cannot run: ${e instanceof Error ? e.message : String(e)}`); }
+      try { firmware = kind.firmware(file, digital); } catch (e) { problems.push(`${chip.ref}: the firmware file "${name}" cannot run: ${e instanceof Error ? e.message : String(e)}`); }
     }
     if (!firmware) choose = true;
     if (!firmware || problems.length) continue;
@@ -212,7 +239,15 @@ export async function chipParts(run: Run, { library, readFile, canChoose = true,
       continue;
     }
     const files = await extra(emulator, digital.files ?? {});
-    out.push({ name: code.name, bytes: packPart(emulatorPackage(emulator, kind, digital, chip, firmware, await program(emulator, kind), files)) });
+    let placed: Placed = { firmware, files, notes: [] };
+    if (kind.place) {
+      try { placed = kind.place(firmware, files); } catch (e) {
+        problems.push(`${chip.ref}: the firmware file "${name}" cannot run: ${e instanceof Error ? e.message : String(e)}`);
+        choose = true;
+        continue;
+      }
+    }
+    out.push({ name: code.name, bytes: packPart(emulatorPackage(emulator, kind, digital, chip, placed, await program(emulator, kind))) });
   }
   if (problems.length) throw cannotRun(problems, choose && canChoose);
   return out;
@@ -244,8 +279,8 @@ async function emulatorFiles(
 }
 
 function emulatorPackage(
-  emulator: IndexEmulator, kind: EmulatorKind, digital: DigitalEmulator, chip: PlacedPart, firmware: Uint8Array,
-  { program, glueUrl }: EmulatorFiles, files: Record<string, Uint8Array> = {},
+  emulator: IndexEmulator, kind: EmulatorKind, digital: DigitalEmulator, chip: PlacedPart, { firmware, files, notes }: Placed,
+  { program, glueUrl }: EmulatorFiles,
 ): PartPackage {
   const key = emulatorKey(emulator);
   // A pad is wired when the chip has something on its pin (or on a pin the part joins it with).
@@ -266,6 +301,10 @@ function emulatorPackage(
       // ... and for an emulator that numbers its analog inputs by pad: the GPIO each of them is on (-1: not a pad)
       ...(digital.taps ? { taps: digital.taps, tapPads: digital.taps.map((name) => digital.pads[name] ?? -1) } : {}),
       wired,
+      // a board's console: what the user types goes there alone
+      ...(digital.console ? { console: digital.console } : {}),
+      // what the adapter tells the user about the firmware when the chip first starts
+      ...(notes.length ? { notes } : {}),
       emulatorKey: key,
       glueUrl,
     },

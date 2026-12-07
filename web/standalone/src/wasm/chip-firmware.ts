@@ -32,7 +32,7 @@ import {
 } from "@pcbjam/shared/sim-library";
 import type { EditRequest } from "@/plugins/edits";
 import { FIRMWARE_SETTING } from "./chip-parts";
-import { imageProblem } from "./esp-image";
+import { imageProblem, takesProgramAlone } from "./esp-image";
 import { programProblem, readIntelHex } from "./intel-hex";
 import type { SaveOutcome } from "./save-flow";
 import type { SimParts } from "./sim-parts";
@@ -46,6 +46,8 @@ export interface ChipFirmware {
   name: string;
   /** Which chip the part is, as its emulator names it ("esp32c3"). Absent when the part does not say. */
   chip?: string;
+  /** The part carries its board's boot loader: it takes an ESP32 program alone, not only a merged image. */
+  takesProgram?: true;
   /** Only for a chip without a board: its clock (see ChipClockLine). */
   clock?: ChipClockLine;
 }
@@ -84,7 +86,8 @@ export async function chipFirmwares(parts: Pick<SimParts, "library" | "matches" 
           value: settings[setting.name]?.value ?? setting.default,
         }
       : undefined;
-    if (name) out.set(symbol.uuid, { uuid: symbol.uuid, ref: match.ref, name, ...(chip ? { chip } : {}), ...(clock ? { clock } : {}) });
+    const takesProgram = takesProgramAlone(digital?.files);
+    if (name) out.set(symbol.uuid, { uuid: symbol.uuid, ref: match.ref, name, ...(chip ? { chip } : {}), ...(takesProgram ? { takesProgram } : {}), ...(clock ? { clock } : {}) });
   }
   return out;
 }
@@ -124,10 +127,11 @@ export function firmwareName(picked: string, ext: FirmwareExtension = ".bin"): s
  * Why a file is not a firmware a project takes, in words, or null. The server asks the
  * same of its first bytes. With `chip` (what the part is, as its emulator names it) a
  * firmware built for another chip is not one either: it would be stored, and then not start.
- * The same for an image that holds the program alone (esp-image.ts). An image is judged
- * by its first bytes; a program (`.hex`) is read whole, so `head` is the file.
+ * The same for an image that holds the program alone (esp-image.ts), unless the part takes
+ * one (`takesProgram`). An image is judged by its first bytes; a program (`.hex`) is read
+ * whole, so `head` is the file.
  */
-export function firmwareProblem(size: number, head: Uint8Array, chip?: string, ext: FirmwareExtension = ".bin"): string | null {
+export function firmwareProblem(size: number, head: Uint8Array, chip?: string, ext: FirmwareExtension = ".bin", takesProgram = false): string | null {
   if (size > MAX_FIRMWARE_UPLOAD_BYTES) return `it is larger than ${MAX_FIRMWARE_UPLOAD_BYTES / (1024 * 1024)} MB, the most a firmware image can be`;
   if (ext === ".hex") {
     try {
@@ -137,7 +141,7 @@ export function firmwareProblem(size: number, head: Uint8Array, chip?: string, e
       return /not an Intel HEX file/.test(why) ? `${why}. The file the Arduino IDE writes is needed: Sketch > Export Compiled Binary` : why;
     }
   }
-  return imageProblem(head, chip);
+  return imageProblem(head, chip, takesProgram, size);
 }
 
 function words(e: unknown): string {
@@ -288,7 +292,7 @@ export async function giveFirmware({ chip, file, doc, save, edit }: GiveFirmware
   if (!name) throw new Error(`"${file.name}" is not a firmware file for ${chip.ref}: its name has to end in ${ext}`);
   if (file.size > MAX_FIRMWARE_UPLOAD_BYTES) throw new Error(`"${file.name}" is not taken: ${firmwareProblem(file.size, new Uint8Array())}`);
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const problem = firmwareProblem(bytes.length, bytes, chip.chip, ext);
+  const problem = firmwareProblem(bytes.length, bytes, chip.chip, ext, !!chip.takesProgram);
   if (problem) throw new Error(`"${file.name}" is not taken: ${problem}`);
 
   const rename = name !== chip.name;

@@ -25,6 +25,7 @@ import {
   type ToolbarButtonModule,
 } from "./live-session";
 import type { SimPartsReader, SimSymbolsModule } from "./sim-parts";
+import { mergedImage } from "./test-utils/esp-images";
 
 const prepared = (over: Partial<PreparedRun> = {}): PreparedRun => ({
   deck: ["* test", "R1 a 0 1k", ".tran 1m 100000 0 1m", ".end"],
@@ -840,10 +841,8 @@ describe("live session: a chip that runs firmware", () => {
     emulatorFile: async (_id: string, name: string) => new TextEncoder().encode(name === "jit.mjs" ? LOADER : "wasm"),
   });
 
-  // the start of an ESP32-C3's merged image
-  const IMAGE = new Uint8Array(40);
-  IMAGE.set([0xe9, 3, 2, 0x2f]);
-  IMAGE[12] = 0x05;
+  // an ESP32-C3's merged image: boot loader, partition table, and a program at 0x10000
+  const IMAGE = mergedImage();
 
   function start(readFile?: (path: string) => Promise<Uint8Array | null>, canChoose?: boolean) {
     const mod: SimSymbolsModule & ToolbarButtonModule = { kicadSimSymbols: () => "{}", kicadSimNetlist: () => "{}", kicadSchToolbarButton: () => true };

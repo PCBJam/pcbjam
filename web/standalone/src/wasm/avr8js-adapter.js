@@ -103,8 +103,12 @@
       ports: { 1: lib.portBConfig, 2: lib.portCConfig, 3: lib.portDConfig },
       timers: [lib.timer0Config, lib.timer1Config, lib.timer2Config],
     };
+    // The ATmega168 (an Arduino Nano 2.x) has the 328's insides and pins, with half its
+    // program memory, RAM and EEPROM. Its interrupt table has the same layout (two words an
+    // entry), so avr8js's descriptions of the 328's timers, serial port and converter fit it.
+    const ATMEGA168 = { ...ATMEGA328, flash: 0x4000, ram: 1024, eeprom: 512 };
     // the 328 without the P is the same chip here: the P is its sleep modes' lower current
-    const CHIPS = { atmega328p: ATMEGA328, atmega328: ATMEGA328 };
+    const CHIPS = { atmega328p: ATMEGA328, atmega328: ATMEGA328, atmega168: ATMEGA168 };
     const chip = CHIPS[config.chip];
 
     // The program memory: the sketch from address 0, 0xff where it has nothing (an erased chip).
@@ -228,6 +232,23 @@
     // A fresh chip: its clock at 0, its program at the reset vector.
     function boot() {
       cpu = new lib.CPU(new Uint16Array(image.buffer), chip.ram);
+      // A sketch is built for one chip, and its start-up code puts the stack at the end of
+      // that chip's RAM, high byte first. A sketch built for a chip with more RAM (an
+      // ATmega328P's on an ATmega168, however small) would run with its stack outside this
+      // chip's memory and do nonsense: it is stopped there, and the user told why. Only that
+      // first setting is judged: later a program may put the stack's high byte anywhere for a
+      // moment (it is written in two halves) without being wrong.
+      const top = chip.ram + 0xff;                   // the last RAM address: avr8js puts 256 bytes of registers first
+      const SPH = 0x5e, sph = cpu.writeHooks[SPH];
+      cpu.writeHooks[SPH] = (value, old, addr, mask) => {
+        cpu.writeHooks[SPH] = sph;
+        if (value > top >> 8 && !dead) {
+          dead = changed = true;
+          trouble("the sketch was built for a chip with more RAM: its stack would start above this chip's memory, which ends at 0x"
+            + top.toString(16).toUpperCase().padStart(4, "0") + ". Build it for this board's chip (in the Arduino IDE: the board and its processor)");
+        }
+        return sph ? sph(value, old, addr, mask) : false;
+      };
       // the chip's clock divider. Its register is watched: the instruction loop has to know
       // at once that the chip's time runs at another pace
       clock = typeof lib.AVRClock === "function" ? new lib.AVRClock(cpu, HZ) : null;
@@ -374,6 +395,7 @@
           step(c);
           c.tick();
           if (changed) {
+            if (dead) break;                            // the sketch is none for this chip (see boot)
             if (rate) {
               // the sketch set the chip's clock divider: the same time is another count from here on
               rate = false;

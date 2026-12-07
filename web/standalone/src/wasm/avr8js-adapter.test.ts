@@ -15,6 +15,9 @@
 // The test of analogRead needs a second sketch (PCBJAM_AVR_ANALOG_FIRMWARE): the same one
 // that also prints "A0 = <analogRead(A0)>, A1 = <analogRead(A1)>" every 200 ms.
 //
+// The test of the ATmega168 needs the first sketch built for an Arduino Nano with an
+// ATmega168 (PCBJAM_AVR_168_FIRMWARE; pcbjam/tests/fixtures/sim-live/uno-demo has both builds).
+//
 // The test of the serial line needs a third (PCBJAM_AVR_TALK_FIRMWARE): it prints
 // "talk: ready. Type on, off or blink." and the prompt "> " without a line end, reads a
 // line, and answers it: "on" switches D8 high and says "the LED is on", any other line
@@ -31,9 +34,11 @@ const AVR8JS = process.env.PCBJAM_AVR8JS ?? "";
 const FIRMWARE = process.env.PCBJAM_AVR_FIRMWARE ?? "";
 const ANALOG = process.env.PCBJAM_AVR_ANALOG_FIRMWARE ?? "";
 const TALK = process.env.PCBJAM_AVR_TALK_FIRMWARE ?? "";
+const FIRMWARE_168 = process.env.PCBJAM_AVR_168_FIRMWARE ?? "";
 const here = AVR8JS && FIRMWARE && existsSync(AVR8JS) && existsSync(FIRMWARE);
 const analogHere = here && ANALOG && existsSync(ANALOG);
 const talkHere = here && TALK && existsSync(TALK);
+const here168 = here && FIRMWARE_168 && existsSync(FIRMWARE_168);
 
 interface Part {
   pj_setup(): number;
@@ -472,6 +477,65 @@ describe.skipIf(!here)("the avr8js adapter with the real avr8js", () => {
     part.pj_unload();
   }, 120_000);
 
+  it.skipIf(!here168)("an ATmega168 runs a sketch built for it; a 328P runs it too", () => {
+    const program = readIntelHex(readFileSync(FIRMWARE_168, "utf8"));
+    for (const chip of ["atmega168", "atmega328p"]) {
+      // a board: no supply input, reset high
+      const { part, lines, run, beats, ready } = bare({ chip, supply: false }, program);
+      part.pj_setup();
+      part.pj_input(0, N, 1, 0);
+      part.pj_input(0, BUTTON, 1, 0);
+      run(1.3);
+      expect([chip, ready()]).toEqual([chip, 1]);
+      expect(lines.filter((l) => l.startsWith("! "))).toEqual([]);
+      const times = beats(0.05);
+      expect(times.length).toBeGreaterThanOrEqual(3);
+      for (let i = 1; i < times.length; i++) expect(times[i]! - times[i - 1]!).toBeCloseTo(0.25, 3);
+      part.pj_unload();
+    }
+  }, 120_000);
+
+  it("stops a sketch built for a chip with more RAM, however small, and says why", () => {
+    // the Uno's sketch (3 kB) fits the ATmega168's 16 kB, but its start-up code puts the stack at 0x8FF
+    const { part, lines, events, run } = bare({ chip: "atmega168", supply: false });
+    part.pj_setup();
+    part.pj_input(0, N, 1, 0);
+    run(0.2);
+    expect(lines.filter((l) => l.startsWith("! "))).toEqual([
+      "! the sketch was built for a chip with more RAM: its stack would start above this chip's memory, which ends at 0x04FF. Build it for this board's chip (in the Arduino IDE: the board and its processor)",
+    ]);
+    // its pins stay as the reset left them: inputs, neither driven nor pulled up
+    expect(events.filter((e) => e.bit >= N && e.state !== 0)).toEqual([]);
+    const seen = events.length;
+    // and it stays stopped
+    run(0.4);
+    expect(lines.filter((l) => l.startsWith("! "))).toHaveLength(1);
+    expect(events).toHaveLength(seen);
+    part.pj_unload();
+  }, 120_000);
+
+  it("judges the stack where the start-up code first sets it, and not where a program puts it for a moment later", () => {
+    // hand-made programs: the stack set (high byte first), then D13 (PB5) high, then a loop
+    const words = (...w: number[]): Uint8Array => Uint8Array.from(w.flatMap((x) => [x & 0xff, x >> 8]));
+    const ldi = (k: number): number => 0xe000 | ((k & 0xf0) << 4) | (k & 0x0f);   // ldi r16, k
+    const [OUT_SPH, OUT_SPL, D13_OUT, D13_HIGH, LOOP] = [0xbf0e, 0xbf0d, 0x9a25, 0x9a2d, 0xcfff];
+    const run168 = (program: Uint8Array) => {
+      const chip = bare({ chip: "atmega168", supply: false }, program);
+      chip.part.pj_setup();
+      chip.part.pj_input(0, N, 1, 0);
+      chip.run(0.01);
+      chip.part.pj_unload();
+      return chip;
+    };
+    // the stack at the ATmega168's end of RAM, then its high byte above it for a moment, and back
+    const moved = run168(words(ldi(0x04), OUT_SPH, ldi(0xff), OUT_SPL, ldi(0x09), OUT_SPH, ldi(0x04), OUT_SPH, D13_OUT, D13_HIGH, LOOP));
+    expect(moved.lines.filter((l) => l.startsWith("! "))).toEqual([]);
+    expect(moved.last(BEAT)).toBe(1);
+    // set above it at the start: stopped
+    const above = run168(words(ldi(0x08), OUT_SPH, ldi(0xff), OUT_SPL, D13_OUT, D13_HIGH, LOOP));
+    expect(above.lines.filter((l) => l.startsWith("! "))).toEqual([expect.stringMatching(/^! the sketch was built for a chip with more RAM/)]);
+  }, 120_000);
+
   it("stays silent, in words, about a program that is none for this chip", () => {
     const make = load();
     const said = (blobs: Record<string, Uint8Array>, chip = "atmega328p"): string[] => {
@@ -484,6 +548,7 @@ describe.skipIf(!here)("the avr8js adapter with the real avr8js", () => {
     };
     // more program than an ATmega328P holds (32 kB): a sketch for a larger board
     expect(said({ "firmware.bin": new Uint8Array(0x8001) })).toEqual(["! the sketch does not fit this chip (32 kB of program memory): it was built for another board"]);
+    expect(said({ "firmware.bin": new Uint8Array(0x4001) }, "atmega168")).toEqual(["! the sketch does not fit this chip (16 kB of program memory): it was built for another board"]);
     expect(said({})).toEqual(["! the chip has no program"]);
     expect(said({ "firmware.bin": new Uint8Array(4) }, "atmega2560")).toEqual(['! this page does not know the chip "atmega2560"']);
   });

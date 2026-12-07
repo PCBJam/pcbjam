@@ -56,8 +56,11 @@
  * (env.serial; a line need not be whole), or, for an engine without it, as whole lines in
  * the part's log, marked "> ". The console is UART0 or the chip's USB serial, whichever
  * the firmware uses; what comes on both (the ROM's start-up lines, ESP-IDF's log) is shown
- * once. What the user types goes to UART0, and to USB serial as well once the firmware has
- * said something there alone.
+ * once. What the user types goes to the console the part names (config.console: "usb" or
+ * "uart0"; the Arduino Nano ESP32's is its USB port), and to it alone: the other port is
+ * the board's own (the Nano's UART0 is its header's TX and RX), and a sketch that reads it
+ * would get the text twice. A part that names none: UART0, and USB serial as well once the
+ * firmware has said something there alone.
  *
  * What the emulator leaves out, and so this part: what a unit other than the PWM unit
  * sends on a pad (UART, I2C, SPI, RMT) is not on the pad: the pad shows its own output
@@ -96,6 +99,9 @@
     // What the user has to be told: the chip does not run, or not as its firmware expects.
     // The page shows such a line where the user looks (live-session.ts, "! ").
     const trouble = (text) => log("! " + text);
+    // What the page found out about the firmware before Play (chip-parts.ts: a Serial the
+    // emulator cannot connect to), said once, when the chip first starts.
+    let noted = false;
     const ZERO = 0, ONE = 1, STRONG = 0;
     const pads = config.pads, N = pads.length;
     // the chip runs this long between two looks at its pads: while they are busy, and at most while they are quiet
@@ -381,6 +387,7 @@
         trouble("the emulator did not start: " + (e && e.message ? e.message : e));
         return false;
       }
+      if (!noted) { noted = true; for (const text of config.notes || []) trouble(text); }
       base = t; floor = 0; gate = 0; queue.length = 0;
       stat.nextReport = 0; startedAt = 0; pwmLookAt = 0; chunk = CHUNK_S;
       lead.usb = ""; lead.uart0 = ""; leadAt = 0; usbTalks = false;
@@ -507,13 +514,16 @@
         chunk = CHUNK_S;                                // the chip may answer: look closely again
       },
 
-      // The user typed this to the chip: bytes for its console's input.
+      // The user typed this to the chip: bytes for its console's input. The part's console
+      // alone gets them (USB serial is the S3's and the C3's USB serial/JTAG block). A part
+      // that names none: UART0, and USB serial too once the firmware has talked there alone.
       pj_serial(bytes) {
         if (dead || !emu || !bytes || !bytes.length) return;       // a chip in reset hears nothing, as on a board
-        forget(now());
+        if (!config.console) forget(now());
+        const usb = config.console === "usb" || (!config.console && usbTalks), uart = config.console !== "usb";
         withBytes(bytes, (p, n) => {
-          w.esp32sim_cosim_uart_input(emu, 0, p, n);
-          if (usbTalks) w.esp32sim_cosim_usb_input(emu, p, n);
+          if (uart) w.esp32sim_cosim_uart_input(emu, 0, p, n);
+          if (usb) w.esp32sim_cosim_usb_input(emu, p, n);
         });
       },
 

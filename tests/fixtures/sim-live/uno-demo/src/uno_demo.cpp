@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Emergence Engineering
+//
 // The sketch of the live simulation's browser tests with an Arduino Uno and with a bare
 // ATmega328P (tests/web/live-sim-arduino.spec.ts, live-sim-atmega.spec.ts). An ordinary
 // Arduino sketch, nothing in it knows that it runs in an emulator.

@@ -22,12 +22,32 @@
 //                               "A: raw <n> mv <n>" and holds GPIO8 high above 1650 mV
 //   PCBJAM_ESP_S3_FIRMWARE      for an ESP32-S3: toggles GPIO2 every 100 us in a busy loop,
 //                               and GPIO5 follows the button on GPIO0
+//   PCBJAM_ESP_NANO_FIRMWARE    for an Arduino Nano ESP32 (16 MB of flash, 8 MB of PSRAM),
+//                               built in the IDE's "Debug mode": prints its lines on USB
+//                               serial and each of them once more on UART0 behind "uart0: ",
+//                               "ready" last; answers a line typed on USB serial with
+//                               "nano-esp32: echo <line>"
+//   PCBJAM_ESP_NANO_TINYUSB_FIRMWARE  the same sketch built in the IDE's default "Normal mode
+//                               (TinyUSB)": the program alone or a merged image
+//   PCBJAM_ESP_NANO_BOTH_FIRMWARE  for an Arduino Nano ESP32, Debug mode, the program alone:
+//                               reads Serial (USB) and Serial0 (UART0), says on Serial
+//                               "nano-esp32: ready" and, for each line one of them hears,
+//                               "nano-esp32: usb heard <line>" or "nano-esp32: uart0 heard <line>"
+//
+//   PCBJAM_NANO_ESP32_DEMO      the Arduino Nano ESP32's demo sketch, the program alone as
+//                               Arduino's board package writes it: its source is in
+//                               tests/fixtures/sim-live/nano-esp32-demo, whose README says how
+//                               to build it (the compiled program is not in this repository).
+//                               Its test needs the emulator's files with the board's boot
+//                               loader and partition table (arduino-nano-esp32-bootloader.bin,
+//                               arduino-nano-esp32-partitions.bin).
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import { jitHostScript } from "./chip-parts";
+import { joinProgram, usesTinyUsbSerial } from "./esp-image";
 
 const EMU = process.env.PCBJAM_ESP32SIM ?? "";
 const file = (name: string | undefined): string => (name && existsSync(name) ? name : "");
@@ -36,7 +56,12 @@ const TALK = file(process.env.PCBJAM_ESP_TALK_FIRMWARE);
 const TIMING = file(process.env.PCBJAM_ESP_TIMING_FIRMWARE);
 const ANALOG = file(process.env.PCBJAM_ESP_ANALOG_FIRMWARE);
 const S3 = file(process.env.PCBJAM_ESP_S3_FIRMWARE);
+const NANO = file(process.env.PCBJAM_ESP_NANO_FIRMWARE);
+const NANO_TINYUSB = file(process.env.PCBJAM_ESP_NANO_TINYUSB_FIRMWARE);
+const NANO_BOTH = file(process.env.PCBJAM_ESP_NANO_BOTH_FIRMWARE);
 const C3_ROM = "esp32c3_rev3_rom.elf", S3_ROM = "esp32s3_rev0_rom.elf";
+const NANO_DEMO = file(process.env.PCBJAM_NANO_ESP32_DEMO);
+const NANO_BOOT = ["arduino-nano-esp32-bootloader.bin", "arduino-nano-esp32-partitions.bin"] as const;
 const emuHere = !!EMU && ["esp32sim.wasm", "jit.mjs", C3_ROM].every((name) => existsSync(join(EMU, name)));
 
 interface Part {
@@ -70,7 +95,10 @@ interface Bench {
 }
 
 /** A chip on the bench: the adapter as the worker has it, with this test as ngspice. */
-function bench(o: { chip: string; rom: string; pads: number[]; firmware: string; wired: number[]; serial?: boolean; tapPads?: number[]; volt?: (input: number, time: number) => number }): Bench {
+function bench(o: {
+  chip: string; rom: string; pads: number[]; firmware: string | Uint8Array; wired: number[]; serial?: boolean;
+  tapPads?: number[]; volt?: (input: number, time: number) => number; notes?: string[]; console?: "usb" | "uart0";
+}): Bench {
   // the page's part: the emulator's script as a script, the adapter as the worker has it
   vm.runInThisContext(jitHostScript(readFileSync(join(EMU, "jit.mjs"), "utf8"), KEY));
   vm.runInThisContext(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "esp32sim-adapter.js"), "utf8"));
@@ -78,8 +106,14 @@ function bench(o: { chip: string; rom: string; pads: number[]; firmware: string;
   const events: Bench["events"] = [], lines: string[] = [], chunks: string[] = [];
   const N = o.pads.length;
   const part = make({
-    blobs: { "emulator.wasm": readFileSync(join(EMU, "esp32sim.wasm")), "rom.elf": readFileSync(join(EMU, o.rom)), "firmware.bin": readFileSync(o.firmware) },
-    config: { chip: o.chip, pads: o.pads, enable: true, wired: o.wired, emulatorKey: KEY, ...(o.tapPads ? { tapPads: o.tapPads } : {}) },
+    blobs: {
+      "emulator.wasm": readFileSync(join(EMU, "esp32sim.wasm")), "rom.elf": readFileSync(join(EMU, o.rom)),
+      "firmware.bin": typeof o.firmware === "string" ? readFileSync(o.firmware) : o.firmware,
+    },
+    config: {
+      chip: o.chip, pads: o.pads, enable: true, wired: o.wired, emulatorKey: KEY, ...(o.tapPads ? { tapPads: o.tapPads } : {}), ...(o.notes ? { notes: o.notes } : {}),
+      ...(o.console ? { console: o.console } : {}),
+    },
     out: (t, bit, state) => events.push({ t, bit, state }),
     log: (text) => lines.push(text),
     ...(o.serial ? { serial: (text: string) => chunks.push(text) } : {}),
@@ -298,3 +332,139 @@ describe.skipIf(!emuHere || !S3 || !existsSync(join(EMU, S3_ROM)))("the esp32sim
     b.part.pj_unload();
   }, 240_000);
 });
+
+describe.skipIf(!emuHere || !NANO || !existsSync(join(EMU, S3_ROM)))("the esp32sim adapter with an Arduino Nano ESP32", () => {
+  it("a sketch that talks on USB serial and on UART0, each its own text, gets what is typed on USB serial", () => {
+    const b = bench({ chip: "esp32s3", rom: S3_ROM, pads: [48], firmware: NANO, wired: [48], serial: true, console: "usb" });
+    b.part.pj_input(0, b.N, 1, 0);
+    b.run(1.5, 1e-3);
+    expect(b.sent()).toContain("nano-esp32: ready");
+    expect(b.sent()).toContain("uart0: nano-esp32: ready");
+    // UART0 says something else within milliseconds of every USB line: USB serial still counts as the sketch's console
+    b.part.pj_serial(new TextEncoder().encode("hello\n"));
+    b.run(1.8, 1e-3);
+    expect(b.sent()).toContain("nano-esp32: echo hello");
+    expect(b.lines.some((l) => l.startsWith("! "))).toBe(false);
+    b.part.pj_unload();
+  }, 240_000);
+
+  it("the page tells a Debug-mode build by its program: no TinyUSB serial port in it", () => {
+    expect(usesTinyUsbSerial(readFileSync(NANO))).toBe(false);
+  });
+
+  it.skipIf(!NANO_TINYUSB)("the page tells a Normal-mode build (TinyUSB) by its program", () => {
+    expect(usesTinyUsbSerial(readFileSync(NANO_TINYUSB))).toBe(true);
+  });
+});
+
+describe.skipIf(!emuHere || ![S3_ROM, ...NANO_BOOT].every((name) => existsSync(join(EMU, name))) || !NANO_BOTH)(
+  "the esp32sim adapter with a Nano ESP32 sketch that reads both of its serial ports",
+  () => {
+    const image = (): Uint8Array => joinProgram(readFileSync(NANO_BOTH), readFileSync(join(EMU, NANO_BOOT[0])), readFileSync(join(EMU, NANO_BOOT[1])));
+    const type = (b: Bench, words: string): void => b.part.pj_serial(new TextEncoder().encode(words));
+
+    it("a board whose console is its USB port: what is typed goes there alone, before the sketch has printed and after", () => {
+      const b = bench({ chip: "esp32s3", rom: S3_ROM, pads: [48], firmware: image(), wired: [48], serial: true, console: "usb" });
+      b.part.pj_input(0, b.N, 1, 0);
+      b.run(0.85, 1e-3);
+      expect(b.sent()).not.toContain("nano-esp32: ready");
+      type(b, "early\n");
+      b.run(1.5, 1e-3);
+      type(b, "hello\n");
+      b.run(1.7, 1e-3);
+      expect(b.sent()).toMatch(/nano-esp32: ready[\s\S]*nano-esp32: usb heard early[\s\S]*nano-esp32: usb heard hello/);
+      expect(b.sent()).not.toContain("uart0 heard");
+      b.part.pj_unload();
+    }, 240_000);
+
+    it("a part that names no console: UART0 hears what is typed, and USB serial too once the firmware talks there alone", () => {
+      const b = bench({ chip: "esp32s3", rom: S3_ROM, pads: [48], firmware: image(), wired: [48], serial: true });
+      b.part.pj_input(0, b.N, 1, 0);
+      b.run(1.5, 1e-3);
+      expect(b.sent()).toContain("nano-esp32: ready");
+      type(b, "hello\n");
+      b.run(1.7, 1e-3);
+      expect(b.sent()).toContain("nano-esp32: uart0 heard hello");
+      expect(b.sent()).toContain("nano-esp32: usb heard hello");
+      b.part.pj_unload();
+    }, 240_000);
+  },
+);
+
+describe.skipIf(!emuHere || ![S3_ROM, ...NANO_BOOT].every((name) => existsSync(join(EMU, name))) || !NANO_DEMO)(
+  "the esp32sim adapter with the Arduino Nano ESP32's demo sketch, put together as Play does",
+  () => {
+    // the board's pads (parts/arduino-nano-esp32): D2 the button, D8 the LED, D13 the heartbeat, A0 and A7 measured
+    const [D2, D8, D13, A0, A7] = [5, 17, 48, 1, 14];
+
+    it("starts the program alone behind the board's boot loader: it prints, blinks, answers its button and what is typed", () => {
+      const image = joinProgram(readFileSync(NANO_DEMO), readFileSync(join(EMU, NANO_BOOT[0])), readFileSync(join(EMU, NANO_BOOT[1])));
+      // built in Debug mode: its Serial is the USB serial/JTAG port, which the emulator has
+      expect(usesTinyUsbSerial(image)).toBe(false);
+      const b = bench({
+        chip: "esp32s3", rom: S3_ROM, pads: [D2, D8, D13, A0, A7], firmware: image, wired: [D2, D8, D13, A0, A7], serial: true,
+        tapPads: [A0, A7], volt: (input) => (input === 0 ? 1.65 : 0.5), console: "usb",
+      });
+      const [BUTTON, LED, BEAT] = [b.bit(D2), b.bit(D8), b.bit(D13)];
+      b.part.pj_input(0, b.N, 1, 0);
+      b.part.pj_input(0, BUTTON, 1, 0);
+      b.run(1.6, 1e-3);
+      expect(b.lines.filter((l) => l.startsWith("! "))).toEqual([]);
+      expect(b.sent()).toContain("nano-esp32-demo: ready");
+      // the heartbeat: every 250 ms, once the sketch has caught up with the time its start took
+      // (millis() is past 250 when loop() first runs: a few toggles at once, at about 0.9 s)
+      const beats = b.events.filter((e) => e.bit === BEAT && e.t > 0.95).map((e) => e.t);
+      expect(beats.length).toBeGreaterThanOrEqual(2);
+      for (let i = 1; i < beats.length; i++) expect(Math.abs(beats[i]! - beats[i - 1]! - 0.25)).toBeLessThan(0.005);
+      // the button, held: the LED goes on at once, and the press is counted
+      const pressed = b.now();
+      b.part.pj_input(pressed, BUTTON, 0, 0);
+      b.run(pressed + 0.1, 1e-3);
+      expect(b.events.find((e) => e.bit === LED && e.state === 1 && e.t >= pressed)?.t ?? 9).toBeLessThan(pressed + 0.005);
+      expect(b.sent()).toContain("nano-esp32-demo: presses 1");
+      // let go: the LED stays on 200 ms longer
+      const released = b.now();
+      b.part.pj_input(released, BUTTON, 1, 0);
+      b.run(released + 0.4, 1e-3);
+      const off = b.events.find((e) => e.bit === LED && e.state === 0 && e.t > released)?.t ?? 9;
+      expect(off - released).toBeGreaterThan(0.19);
+      expect(off - released).toBeLessThan(0.23);
+      // what is typed on Serial reaches it: the voltages on A0 and A7, and the PSRAM it found
+      b.part.pj_serial(new TextEncoder().encode("am"));
+      b.run(b.now() + 0.2, 1e-3);
+      const analog = /nano-esp32-demo: analog A0=(\d+) A7=(\d+)/.exec(b.sent());
+      expect(analog).not.toBeNull();
+      expect(Math.abs(Number(analog![1]) - 1650)).toBeLessThanOrEqual(25);
+      expect(Math.abs(Number(analog![2]) - 500)).toBeLessThanOrEqual(25);
+      expect(b.sent()).toMatch(/nano-esp32-demo: psram 83\d{5}/);
+      b.part.pj_unload();
+    }, 240_000);
+
+    it("what is typed before the sketch has printed anything reaches it", () => {
+      const image = joinProgram(readFileSync(NANO_DEMO), readFileSync(join(EMU, NANO_BOOT[0])), readFileSync(join(EMU, NANO_BOOT[1])));
+      const b = bench({ chip: "esp32s3", rom: S3_ROM, pads: [D13], firmware: image, wired: [D13], serial: true, console: "usb" });
+      b.part.pj_input(0, b.N, 1, 0);
+      // the sketch opens Serial in setup(), at about 0.9 s: typed while the chip still starts
+      b.run(0.85, 1e-3);
+      expect(b.sent()).not.toContain("nano-esp32-demo: ready");
+      b.part.pj_serial(new TextEncoder().encode("m"));
+      b.run(1.4, 1e-3);
+      expect(b.sent()).toMatch(/nano-esp32-demo: ready[\s\S]*nano-esp32-demo: psram 83\d{5}/);
+      b.part.pj_unload();
+    }, 240_000);
+
+    it("says once, when the chip starts, what the page found out about the firmware", () => {
+      const image = joinProgram(readFileSync(NANO_DEMO), readFileSync(join(EMU, NANO_BOOT[0])), readFileSync(join(EMU, NANO_BOOT[1])));
+      const b = bench({ chip: "esp32s3", rom: S3_ROM, pads: [D13], firmware: image, wired: [D13], serial: true, notes: ["its Serial is somewhere else"] });
+      b.part.pj_input(0, b.N, 1, 0);
+      b.run(0.3, 1e-3);
+      // reset and start again: not said a second time
+      b.part.pj_input(b.now(), b.N, 0, 0);
+      b.run(b.now() + 0.01, 1e-3);
+      b.part.pj_input(b.now(), b.N, 1, 0);
+      b.run(b.now() + 0.3, 1e-3);
+      expect(b.lines.filter((l) => l.startsWith("! "))).toEqual(["! its Serial is somewhere else"]);
+      b.part.pj_unload();
+    }, 240_000);
+  },
+);

@@ -1,0 +1,5 @@
+# Kept byte for byte: the READMEs give the SHA-256 of these files, and the copies of the
+# Arduino core are compared with the archives they come from. Git must not change their
+# line ends on a checkout or a commit (core.autocrlf on Windows).
+*.hex -text
+arduino-cores/** -text

@@ -20,10 +20,19 @@ import { openSimulationMenu } from './overlay-menu';
  *                        of its emulators (the library's `publish:snapshot --to <folder>`)
  *   PCBJAM_ESP_FIRMWARE  a merged image for an ESP32-C3: prints "ready", toggles GPIO10
  *                        every 250 ms, holds GPIO8 high while GPIO9 is low
+ *   PCBJAM_NANO_ESP32_DEMO  the Arduino Nano ESP32's demo sketch, compiled (the second test)
  *
  * The e2e build points VITE_SIM_LIBRARY_URL at /e2e-sim-library (playwright-web.config.ts);
  * the test answers that address from the folder, and the project's firmware.bin from the
  * image (the fixture folder stays as it is).
+ *
+ * A second test runs an Arduino Nano ESP32 (tests/fixtures/demo/live-sim/nano-esp32.kicad_sch:
+ * KiCad's symbol of the board, a button on D2, LEDs on D8 and D13 with 220 ohm for its 3.3 V
+ * pins, a reset button) with the
+ * sketch of tests/fixtures/sim-live/nano-esp32-demo: its source is in this repository, its
+ * compiled program is not (that folder's README says how to build it and why). The program
+ * is the program alone, as the Arduino IDE exports it; the page puts it together with the
+ * board's boot loader and partition table from the library.
  *
  * Time is never waited for: every wait is a poll for a state of the page.
  */
@@ -32,6 +41,8 @@ const SCOPE = 'default';
 const here = (p: string | undefined): string => (p && fs.existsSync(p) ? path.resolve(p) : '');
 const LIBRARY = here(process.env.PCBJAM_SIM_SNAPSHOT);
 const FIRMWARE = here(process.env.PCBJAM_ESP_FIRMWARE);
+/** The Arduino Nano ESP32's demo sketch, compiled: the program alone (its README tells what it does). */
+const NANO_DEMO = here(process.env.PCBJAM_NANO_ESP32_DEMO);
 
 const menuRow = (page: Page) => page.getByTestId('live-sim-toggle');
 const widget = (page: Page, kind: string, ref: string) => page.locator(`[data-testid="live-${kind}"][data-ref="${ref}"]`);
@@ -138,6 +149,98 @@ test.describe('live simulation: an ESP32 module runs the firmware of the project
     await page.mouse.up();
     await expect(key).toHaveAttribute('data-held', 'false');
     await expect.poll(() => level(led), { message: 'letting go puts it out', timeout: 30000 }).toBeLessThan(0.05);
+    await expect(page.getByTestId('live-sim-error')).toHaveCount(0);
+
+    await openSimulationMenu(page);
+    await menuRow(page).click();
+    await openSimulationMenu(page);
+    await expect(menuRow(page), 'stopped').toHaveAttribute('data-live-state', 'idle', { timeout: 60000 });
+  });
+});
+
+/** Holds the mouse down on a button's zone until `held` is done, then lets go. */
+async function hold(page: Page, key: Locator, held: () => Promise<void>): Promise<void> {
+  const k = (await key.boundingBox())!;
+  await page.mouse.move(k.x + k.width / 2, k.y + k.height / 2);
+  await page.mouse.down();
+  await expect(key).toHaveAttribute('data-held', 'true');
+  await held();
+  await page.mouse.up();
+  await expect(key).toHaveAttribute('data-held', 'false');
+}
+
+/** How often the console's text has `words`. */
+const said = async (text: Locator, words: string): Promise<number> => ((await text.textContent()) ?? '').split(words).length - 1;
+
+test.describe('live simulation: an Arduino Nano ESP32 runs the sketch the Arduino IDE exports', () => {
+  test.skip(!LIBRARY || !NANO_DEMO, 'needs the library and the compiled demo sketch on this machine (PCBJAM_SIM_SNAPSHOT, PCBJAM_NANO_ESP32_DEMO)');
+
+  test("Play joins the program with the board's boot loader: it prints, blinks, answers its button, what is typed and its reset", async ({ page }) => {
+    test.setTimeout(600000);
+    const asked = await serveLibrary(page);
+    const firmware = await serveProjectFile(page, 'firmware.bin', NANO_DEMO);
+    await bootSchematic(page, 'live-sim/nano-esp32.kicad_sch');
+
+    // The serial console first, so that nothing the sketch prints is missed.
+    await openSimulationMenu(page);
+    await page.getByTestId('sim-console-panel-toggle').click();
+    await expect(page.getByTestId('sim-console-panel')).toBeVisible();
+
+    await openSimulationMenu(page);
+    await expect(menuRow(page)).toHaveAttribute('data-live-state', 'idle', { timeout: 60000 });
+    await menuRow(page).click();
+    await openSimulationMenu(page);
+    await expect(menuRow(page), 'the circuit runs').toHaveAttribute('data-live-state', 'running', { timeout: 180000 });
+    await closeOverlayMenu(page);
+    await expect(page.getByTestId('live-sim-error')).toHaveCount(0);
+
+    // What was fetched for the board: the emulator, the S3's ROM, the board's boot loader and
+    // partition table, and the project's program.
+    const emulator = asked.filter((p) => p.startsWith('emulators/esp32sim/')).map((p) => p.split('/').pop()).sort();
+    expect(emulator).toEqual(['arduino-nano-esp32-bootloader.bin', 'arduino-nano-esp32-partitions.bin', 'esp32s3_rev0_rom.elf', 'esp32sim.wasm', 'jit.mjs']);
+    expect(firmware.reads).toBeGreaterThan(0);
+
+    // The sketch starts and says so on Serial, once; a Debug-mode program gets no notice.
+    const text = page.getByTestId('sim-console-text');
+    await expect(text).toContainText('nano-esp32-demo: ready', { timeout: 120000 });
+    expect(await said(text, 'nano-esp32-demo: ready')).toBe(1);
+    await expect(page.getByTestId('sim-console-panel')).toHaveAttribute('data-can-send', 'yes');
+    await expect(page.getByTestId('live-sim-chip')).toHaveCount(0);
+
+    // The heartbeat: the LED on D13 goes on and off.
+    const beat = widget(page, 'glow', 'D2');
+    const led = widget(page, 'glow', 'D1');
+    const key = widget(page, 'press', 'SW1');
+    const reset = widget(page, 'press', 'SW2');
+    for (const w of [beat, led, key, reset]) await expect(w).toHaveCount(1);
+    await expect.poll(() => level(beat), { message: 'the heartbeat LED is on', timeout: 30000, intervals: [20] }).toBeGreaterThan(0.5);
+    await expect.poll(() => level(beat), { message: 'the heartbeat LED is off', timeout: 30000, intervals: [20] }).toBeLessThan(0.05);
+
+    // The button: held, the sketch's interrupt lights the LED on D8 and the press is printed;
+    // let go, the LED goes out 200 ms later.
+    expect(await level(led), 'the LED on D8 is dark').toBeLessThan(0.05);
+    await hold(page, key, async () => {
+      await expect.poll(() => level(led), { message: 'holding the button lights the LED on D8', timeout: 30000 }).toBeGreaterThan(0.5);
+      await expect(text).toContainText('nano-esp32-demo: presses 1', { timeout: 30000 });
+    });
+    await expect.poll(() => level(led), { message: 'letting go puts it out', timeout: 30000 }).toBeLessThan(0.05);
+
+    // What is typed reaches the sketch over the board's USB port: it says how much PSRAM it found.
+    const input = page.getByTestId('sim-console-input');
+    await input.fill('m');
+    await input.press('Enter');
+    await expect(input).toHaveValue('');
+    await expect(text).toContainText(/nano-esp32-demo: psram 83\d{5}/, { timeout: 30000 });
+    await page.screenshot({ path: test.info().outputPath('web-live-sim-nano-esp32.png'), scale: 'css' });
+
+    // The reset button: held, the chip stands still and lets its pins go, so the heartbeat LED
+    // is dark; let go, it boots again and the sketch says so again.
+    await hold(page, reset, async () => {
+      await expect.poll(() => level(beat), { message: 'a chip in reset drives nothing', timeout: 30000 }).toBeLessThan(0.05);
+      expect(await said(text, 'nano-esp32-demo: ready'), 'nothing is printed in reset').toBe(1);
+    });
+    await expect.poll(() => said(text, 'nano-esp32-demo: ready'), { message: 'after the reset the sketch starts again', timeout: 60000 }).toBe(2);
+    await expect.poll(() => level(beat), { message: 'the heartbeat is back', timeout: 30000, intervals: [20] }).toBeGreaterThan(0.5);
     await expect(page.getByTestId('live-sim-error')).toHaveCount(0);
 
     await openSimulationMenu(page);
