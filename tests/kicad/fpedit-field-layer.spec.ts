@@ -75,6 +75,61 @@ test.describe('Footprint Properties: field layer', () => {
             { message: 'the Reference moved to B.Silkscreen', timeout: 15000 }).toBe('B.Silkscreen');
     });
 
+    // Keyboard only: from cell navigation, Space opens the layer list, the
+    // arrows move in it and Enter picks. Focus must come back to the grid so
+    // the arrows move the grid cursor again (the wasm port focuses the list
+    // while it is open; wx src/wasm/window.cpp hands focus back to the combo
+    // when the list hides). On the last row Enter must reach the list too:
+    // GRID_TRICKS commits the cell on a last-row Enter and used to do that
+    // before the open list saw the key (common/grid_tricks.cpp).
+    test('the layer list works from the keyboard, also on the last row', async ({ page, testLogger }) => {
+        await openEcc83WithFootprintEditor(page, testLogger, { [FP]: BODY });
+        await loadInEditor(page, FP);
+        await editorAction(page, 'pcbnew.ModuleEditor.footprintProperties');
+
+        let cells: Cell[] = [];
+        await expect.poll(async () => (cells = await layerCells(page)).map((c) => c.label).join(),
+            { message: 'Fields grid', timeout: 30000 }).toBe('F.Silkscreen,F.Fab,F.Fab,F.Fab');
+        const labels = async () => (await layerCells(page)).map((c) => c.label).join();
+
+        // The text cell left of the Reference's layer, then Enter: cell navigation.
+        const textCell = await page.evaluate((y) => {
+            const row = window.wxElementRegistry!.findAllRendered({ elementType: 'gridcell' })
+                .filter((e: any) => Math.round(e.centerY) === Math.round(y))
+                .map((e: any) => e.centerX as number).sort((a, b) => a - b);
+            return row[row.length - 2];
+        }, cells[0].y);
+        await page.mouse.click(textCell, cells[0].y);
+        await page.keyboard.press('Enter');
+        await page.keyboard.press('ArrowUp');
+        await page.keyboard.press('ArrowRight');
+
+        const pickNext = async (message: string) => {
+            await page.keyboard.press('Space');
+            await expect.poll(() => popupShown(page), { message: `${message}: list open`, timeout: 10000 }).toBe(true);
+            await page.keyboard.press('ArrowDown');
+            await page.keyboard.press('Enter');
+            await expect.poll(() => popupShown(page), { message: `${message}: list closed`, timeout: 10000 }).toBe(false);
+        };
+
+        await pickNext('Reference');
+        await expect.poll(labels, { message: 'Reference on B.Silkscreen', timeout: 10000 })
+            .toBe('B.Silkscreen,F.Fab,F.Fab,F.Fab');
+
+        // The arrows move the grid cursor again: down to the Value's layer.
+        await page.keyboard.press('ArrowDown');
+        await pickNext('Value');
+        await expect.poll(labels, { message: 'Value on B.Fab', timeout: 10000 })
+            .toBe('B.Silkscreen,B.Fab,F.Fab,F.Fab');
+
+        // The last row: Enter picks from the list instead of committing the cell.
+        await page.keyboard.press('ArrowDown');
+        await page.keyboard.press('ArrowDown');
+        await pickNext('Description');
+        await expect.poll(labels, { message: 'Description on B.Fab', timeout: 10000 })
+            .toBe('B.Silkscreen,B.Fab,F.Fab,B.Fab');
+    });
+
     test.describe('in a short window', () => {
         test.use({ viewport: { width: 1280, height: 420 } });
 
