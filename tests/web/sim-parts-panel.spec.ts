@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { openOverlayMenu, openSimulationMenu } from './overlay-menu';
 import { shotPath } from '../e2e/utils/element-tracker';
+import { mergedImage } from '../../web/standalone/src/wasm/test-utils/esp-images';
 
 /**
  * Simulation parts panel e2e (live simulation, first piece): the floating
@@ -82,8 +83,9 @@ const CHIP_INDEX = {
   ],
   emulators: [],
 };
-// The first bytes of a real ESP32-C3 image, and a file of words with a firmware's name.
-const IMAGE = Buffer.concat([Buffer.from('e903022f10bf3c40ee0000000500000000ffff0000000001', 'hex'), Buffer.alloc(40, 0xff)]);
+// A whole ESP32-C3 flash image as the page checks it (boot loader, partition table and a
+// program, each complete), and a file of words with a firmware's name.
+const IMAGE = Buffer.from(mergedImage());
 const WORDS = Buffer.from('just words, long enough to fill the header of an image');
 // The same image as built for an ESP32-S3: the number of the chip is in bytes 12 and 13.
 const OTHER_CHIP = Buffer.from(IMAGE);
