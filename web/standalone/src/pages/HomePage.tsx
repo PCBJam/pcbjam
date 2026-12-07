@@ -25,6 +25,7 @@ import { SAVE_COMMITTED, type SaveBytes } from "@/wasm/save-flow";
 import { LocalProjectView, type LocalFile } from "@/components/LocalProjectView";
 import { StorageUsageCard } from "@/components/StorageUsageCard";
 import { WasmTool } from "@/components/WasmTool";
+import { PreflightGate } from "@/preflight/PreflightGate";
 
 /** A KiCad project picked from the local filesystem (no backend involved). */
 interface LocalProject {
@@ -168,19 +169,24 @@ export function HomePage() {
   // read libraries from the backend (libsSourceConfig) and persist through the
   // lib write bridge; document editors open a blank document. Either way there's
   // no project fetch/save plumbing to wire.
+  // Both launches below go through the device check, like ToolPage and
+  // LibToolPage: an unsupported browser gets the blocking dialog, not a glue
+  // that dies at startup.
   if (launchedTool) {
     return (
-      <WasmTool
-        tool={launchedTool.tool}
-        slug="local"
-        scopeId="local"
-        projectId="local"
-        files={[]}
-        libsSource={launchedTool.libsSource}
-        fetchBytes={async (p) => {
-          throw new Error(`no project file to fetch: ${p}`);
-        }}
-      />
+      <PreflightGate>
+        <WasmTool
+          tool={launchedTool.tool}
+          slug="local"
+          scopeId="local"
+          projectId="local"
+          files={[]}
+          libsSource={launchedTool.libsSource}
+          fetchBytes={async (p) => {
+            throw new Error(`no project file to fetch: ${p}`);
+          }}
+        />
+      </PreflightGate>
     );
   }
 
@@ -188,16 +194,18 @@ export function HomePage() {
   // one-shot for this page load — render the editor full-screen and nothing else.
   if (local && launched) {
     return (
-      <WasmTool
-        tool={launched.tool}
-        slug="local"
-        scopeId="local"
-        projectId="local"
-        files={local.files}
-        targetPath={launched.target}
-        fetchBytes={local.fetchBytes}
-        saveBytes={local.saveBytes}
-      />
+      <PreflightGate>
+        <WasmTool
+          tool={launched.tool}
+          slug="local"
+          scopeId="local"
+          projectId="local"
+          files={local.files}
+          targetPath={launched.target}
+          fetchBytes={local.fetchBytes}
+          saveBytes={local.saveBytes}
+        />
+      </PreflightGate>
     );
   }
 

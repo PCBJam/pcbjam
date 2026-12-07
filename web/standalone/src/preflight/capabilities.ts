@@ -4,9 +4,9 @@
  * A pure, unit-testable probe of the browser/device against what the KiCad WASM
  * editor actually requires. It does NOT block anything by itself; it returns a
  * report that `PreflightGate` turns into a blocking dialog (fatal) or an advisory
- * banner (warnings). The four `fatal` checks are the genuinely-cannot-run ones
- * (no SharedArrayBuffer / WASM / threads / WebGL2 — all load-bearing facts in
- * boot.ts and vite.config.ts); everything else is a soft `warn`.
+ * banner (warnings). The five `fatal` checks are the genuinely-cannot-run ones
+ * (no SharedArrayBuffer / WASM / JSPI / threads / WebGL2: all load-bearing facts
+ * in boot.ts, vite.config.ts and the -sJSPI link); everything else is a soft `warn`.
  *
  * Every issue carries a stable `code` so warnings can be correlated with real OOM
  * reports later (feature 0003) and so a "don't show again" choice can be keyed to
@@ -126,9 +126,8 @@ export function probeCapabilities(): CapabilityReport {
       code: "no-sab",
       title: "Shared memory is unavailable",
       detail:
-        "The editor needs SharedArrayBuffer with cross-origin isolation. " +
-        "This usually means a desktop Chrome or Edge browser is required; " +
-        "Safari and iOS lack the threading support KiCad relies on.",
+        "The editor needs SharedArrayBuffer with cross-origin isolation, and " +
+        "this page didn't get it. Update your browser, or try another desktop browser.",
     });
   }
 
@@ -140,6 +139,31 @@ export function probeCapabilities(): CapabilityReport {
       code: "no-wasm",
       title: "WebAssembly is not supported",
       detail: "This browser cannot run WebAssembly, which the editor is built on.",
+    });
+  }
+
+  // --- fatal: JSPI (WebAssembly stack switching) -----------------------------
+  // The editor links with -sJSPI: its glue wraps the async imports in
+  // `new WebAssembly.Suspending(...)` before the wasm is even fetched, so a
+  // browser without JSPI (Safari before 27, older Chrome and Firefox) throws a
+  // TypeError there and the editor never starts: the boot only gives up with a
+  // generic "runtime did not initialize" error after 90 s. Only meaningful when
+  // WebAssembly exists; otherwise no-wasm already explains it.
+  const wasmApi = hasWasm
+    ? (WebAssembly as unknown as { Suspending?: unknown; promising?: unknown })
+    : undefined;
+  const hasJspi =
+    typeof wasmApi?.Suspending === "function" &&
+    typeof wasmApi?.promising === "function";
+  info.jspi = hasJspi;
+  if (hasWasm && !hasJspi) {
+    fatal.push({
+      code: "no-jspi",
+      title: "This browser is missing a feature the editor needs",
+      detail:
+        "The editor needs a WebAssembly feature (JSPI) that this browser doesn't " +
+        "have. Safari 27, Firefox 153 and current Chrome and Edge have it. Update " +
+        "your browser, or open the editor in one of those.",
     });
   }
 
