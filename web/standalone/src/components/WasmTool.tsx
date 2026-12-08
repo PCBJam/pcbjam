@@ -5,6 +5,7 @@ import {
   commentsRoomId,
   FILELESS_TOOLS,
   fileToDoc,
+  LIBRARY_EDITOR_DOCUMENTS,
   liftLegacyComments,
   listThreads,
   projectPath,
@@ -137,7 +138,7 @@ import {
 import { sidecarPathsFor, startSidecarRooms, type SidecarRooms } from "@/wasm/collab/sidecar-rooms";
 import { boardSidecarPaths, createSidecarSweep, type SidecarSweep } from "@/wasm/collab/sidecar-sweep";
 import { capturePlotOutputs, type PlotOutputCapture, type PlotOutputWindow } from "@/wasm/plot-outputs";
-import type * as Y from "yjs";
+import * as Y from "yjs";
 import { createOomWatch, restartViaAirlock } from "@/recovery/oom-watch";
 import { useTabCensus } from "@/recovery/useTabCensus";
 import { isFirefox, type EditorTabInfo } from "@/recovery/tab-census";
@@ -680,7 +681,12 @@ export function WasmTool({
   // the server then lists tutorials only, and the Session menu shows the
   // Tutorials section without the Plugins one.
   const tutorialsOnly = !pluginsOn && tutorialsOn && !localPluginLab;
-  const pluginPocEnabled = (pluginsOn || tutorialsOn || localPluginLab) && (tool === "pcbnew" || tool === "eeschema");
+  // A project's own symbol editor (ai-chat 0034): plugins that name the surface run there too. It
+  // has no project file and no shared document; the library page's editor has no project at all.
+  const projectSymbolEditor = tool === "symbol_editor" && !libScoped && projectId !== "local";
+  const pluginPocEnabled = (pluginsOn || tutorialsOn || localPluginLab) && (tool === "pcbnew" || tool === "eeschema" || projectSymbolEditor);
+  /** The plugin sidebar reads a shared document; a library editor has none, so it gets an empty one. */
+  const [libraryPanelDoc] = React.useState(() => new Y.Doc());
   const [pluginView, setPluginView] = React.useState<PluginView>(null);
   const pluginCatalog = usePluginCatalog(ready && pluginPocEnabled);
   // A tutorial just started here (Tutorials menu / web Tutorials page): open its panel.
@@ -3066,7 +3072,7 @@ export function WasmTool({
 
       {ready && pluginPocEnabled && (
         <React.Suspense fallback={null}>
-          <PluginSidebar project={{id:projectId,scope:scopeId,name:slug}} projectFiles={files} doc={panelDoc} tool={tool} readOnly={!!readOnly} fileName={targetPath ?? "Current document"}
+          <PluginSidebar project={{id:projectId,scope:scopeId,name:slug}} projectFiles={files} doc={projectSymbolEditor ? libraryPanelDoc : panelDoc} tool={tool} readOnly={!!readOnly} fileName={projectSymbolEditor ? LIBRARY_EDITOR_DOCUMENTS["editor:symbol_editor"]! : (targetPath ?? "Current document")}
             view={pluginView} onViewChange={setPluginView} catalog={pluginCatalog} />
         </React.Suspense>
       )}
