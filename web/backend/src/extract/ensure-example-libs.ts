@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { access, realpath, rename, rm } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -16,9 +16,11 @@ import {
  *
  * Wired into the backend's `dev`/`start` (see package.json). Idempotent and
  * offline after the first run:
- *   - if `.libs` is already populated, it does nothing (no network);
+ *   - if `.libs` holds every library and item of the pick lists, it does
+ *     nothing (no network);
  *   - otherwise it shallow + blobless + sparse-clones ONLY the needed lib dirs
- *     into `.cache/`, then extracts.
+ *     into `.cache/` (or adds the missing ones to that clone), extracts them
+ *     into a new folder and puts it in place of `.libs` once it is complete.
  *
  * Re-provision from scratch with `FORCE_EXAMPLE_LIBS=1`.
  */
@@ -48,6 +50,15 @@ function run(cmd: string, args: string[]): Promise<void> {
   });
 }
 
+/** The top folder of the git checkout `dir` is in, or null when it is in none. */
+function gitTop(dir: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", dir, "rev-parse", "--show-toplevel"], (err, stdout) =>
+      resolve(err ? null : stdout.trim()),
+    );
+  });
+}
+
 async function exists(p: string): Promise<boolean> {
   return access(p)
     .then(() => true)
@@ -63,7 +74,21 @@ async function ensureCheckout(
   dest: string,
   sparseDirs: string[],
 ): Promise<void> {
-  if (await exists(dest)) return; // cached — stay offline
+  if (await exists(dest)) {
+    // cached: stay offline, unless the pick list has grown since the clone
+    const missing = (await Promise.all(sparseDirs.map((d) => exists(path.join(dest, d))))).some((there) => !there);
+    if (!missing) return;
+    // Only a clone of its own is changed: a folder without its own .git would
+    // let git find the pcbjam checkout around it.
+    const top = await gitTop(dest);
+    if (top !== null && top === (await realpath(dest))) {
+      console.log(`[example-libs] ${dest}: the pick list grew, checking out its ${sparseDirs.length} dir(s)…`);
+      await run("git", ["-C", dest, "sparse-checkout", "set", ...sparseDirs]);
+      return;
+    }
+    console.log(`[example-libs] ${dest} is no clone of its own: cloning it again`);
+    await rm(dest, { recursive: true, force: true });
+  }
   console.log(`[example-libs] cloning ${url} @ ${KICAD_REF} (sparse)…`);
   await run("git", [
     "clone",
@@ -82,12 +107,14 @@ async function ensureCheckout(
 }
 
 async function provisioned(): Promise<boolean> {
-  // A couple of representative index.json files signal a complete extract.
-  const [sym, fp] = await Promise.all([
-    exists(path.join(OUT_DIR, "Device", "index.json")),
-    exists(path.join(OUT_DIR, "Resistor_SMD", "index.json")),
-  ]);
-  return sym && fp;
+  // Every library's index and every item of both pick lists is there: a list
+  // that grew provisions again.
+  const files = [
+    ...[...Object.keys(SYMBOL_MANIFEST), ...Object.keys(FOOTPRINT_MANIFEST)].map((lib) => path.join(OUT_DIR, lib, "index.json")),
+    ...Object.entries(SYMBOL_MANIFEST).flatMap(([lib, names]) => names.map((n) => path.join(OUT_DIR, lib, `${n}.kicad_sym`))),
+    ...Object.entries(FOOTPRINT_MANIFEST).flatMap(([lib, names]) => names.map((n) => path.join(OUT_DIR, lib, `${n}.kicad_mod`))),
+  ];
+  return (await Promise.all(files.map(exists))).every(Boolean);
 }
 
 async function main(): Promise<void> {
@@ -103,12 +130,24 @@ async function main(): Promise<void> {
   await ensureCheckout(SYMBOLS_URL, SYMBOLS_SRC, symbolDirs);
   await ensureCheckout(FOOTPRINTS_URL, FOOTPRINTS_SRC, footprintDirs);
 
+  // Extract into a folder of its own (in .cache/, which git ignores) and put it
+  // in place only once complete, so a refresh that fails leaves the libraries
+  // there were.
+  const fresh = path.join(CACHE_DIR, `libs-new-${process.pid}`);
+  const old = path.join(CACHE_DIR, `libs-old-${process.pid}`);
   console.log(`[example-libs] extracting -> ${OUT_DIR}`);
-  const { libs, symbols, footprints } = await extractAll({
-    symbolsSrc: SYMBOLS_SRC,
-    footprintsSrc: FOOTPRINTS_SRC,
-    out: OUT_DIR,
-  });
+  let counts: Awaited<ReturnType<typeof extractAll>>;
+  try {
+    counts = await extractAll({ symbolsSrc: SYMBOLS_SRC, footprintsSrc: FOOTPRINTS_SRC, out: fresh });
+  } catch (err) {
+    await rm(fresh, { recursive: true, force: true });
+    throw err;
+  }
+  const hadOld = await exists(OUT_DIR);
+  if (hadOld) await rename(OUT_DIR, old);
+  await rename(fresh, OUT_DIR);
+  if (hadOld) await rm(old, { recursive: true, force: true });
+  const { libs, symbols, footprints } = counts;
   console.log(
     `[example-libs] ready: ${libs} lib(s), ${symbols} symbols + ${footprints} footprints`,
   );
@@ -118,5 +157,5 @@ main().catch((err) => {
   // Don't hard-fail the dev server over a libs hiccup (e.g. offline first run):
   // the backend still serves projects, just with no origin libraries.
   console.error(`[example-libs] WARN: ${err instanceof Error ? err.message : err}`);
-  console.error("[example-libs] backend will start without origin libraries.");
+  console.error("[example-libs] backend will start with the origin libraries already there, if any.");
 });

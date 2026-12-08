@@ -50,6 +50,9 @@ export const FOOTPRINT_MANIFEST: Record<string, string[]> = {
   Capacitor_THT: ["CP_Radial_D5.0mm_P2.00mm"],
   Package_TO_SOT_SMD: ["SOT-23"],
   "Connector_PinHeader_2.54mm": ["PinHeader_1x02_P2.54mm_Vertical"],
+  // The footprints KiCad's Arduino symbols name: the live-simulation boards' ERC and Update
+  // PCB test (tests/web/live-sim-board-pcb.spec.ts) puts them on a board.
+  Module: ["Arduino_UNO_R3", "Arduino_UNO_R2", "Arduino_Nano"],
 };
 
 interface IndexItem {
