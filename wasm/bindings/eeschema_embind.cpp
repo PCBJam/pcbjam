@@ -87,6 +87,7 @@
 #include "pcbjam_libs_reload.h"
 #include "pcbjam_async_policy.h"
 #include "part_copy_symbol.h"
+#include "part_agent_symbol.h"
 #include "sim_symbols.h"
 #include "sim_netlist.h"
 #include "sim_places.h"
@@ -4311,6 +4312,12 @@ EMSCRIPTEN_BINDINGS(eeschema) {
     function("kicadSheetsRefs", &schSheetsRefs);
     // libs 0031: open a part's team-library copy (tool-unique name, merged-image safe).
     function("kicadSymbolEditorOpenCopy", &symbolEditorOpenCopy);
+    // ai-chat 0034: an assistant reads the symbol editor's symbol and applies a changed one as
+    // one undo step (tool-unique names, merged-image safe). The apply's result is polled with
+    // kicadPluginEditStatus.
+    function("kicadSymbolPartRead", &pcbjam_part_agent::symbolRead);
+    function("kicadSymbolPartApply", &pcbjam_part_agent::symbolApply);
+    function("kicadSymbolPartOpen", &pcbjam_part_agent::symbolOpen);
     // Live simulation: the hierarchy's symbols, fields and pin nets (tool-unique name,
     // merged-image safe).
     function("kicadSimSymbols", &schSimSymbols);
