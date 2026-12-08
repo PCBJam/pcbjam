@@ -1,0 +1,85 @@
+/**
+ * The part open in a library editor, for a plugin (`library.current` / `library.apply`): the
+ * symbol editor's symbol, whether that editor is the page's tool or a window opened from the
+ * schematic editor (the engine finds the frame). A read answers the symbol as shown, unsaved
+ * changes included; an apply replaces it with a changed body as ONE undo step and saves
+ * nothing. The engine refuses an apply made from an older read (`rev`), a body it cannot parse,
+ * another symbol's name, and a derived symbol. The receipt is polled like a plugin edit's.
+ */
+export interface PartModule {
+  kicadSymbolPartRead(): string;
+  kicadSymbolPartApply(json: string): string;
+  kicadPluginEditStatus(operation: number): string;
+  kicadCancelPluginEdit?(operation: number): boolean;
+}
+export interface PartApplyRequest { kind: 'symbol'; label: string; body: string; rev: string }
+
+const MESSAGES: Record<string, string> = {
+  NO_EDITOR: 'No symbol is open in the symbol editor',
+  STALE: 'The symbol changed in the editor since it was read; read it again',
+  INVALID: 'KiCad cannot read the changed symbol, or it has another name',
+  DERIVED: 'A derived symbol cannot be changed this way yet',
+  READ_ONLY: 'This editor is read-only',
+  BUSY: 'The editor is opening a file',
+  EDIT_PENDING: 'Another edit is still being applied',
+  FAILED: 'The editor stopped while applying the change; nothing may have changed',
+  STILL_RUNNING: 'The editor is still applying the change after 30 s; it may still land, as one undo step',
+};
+export const partError = (code: string) => Object.assign(new Error(MESSAGES[code] ?? 'The part could not be changed'), { code });
+
+export function partModule(): PartModule | null {
+  const mod = (window as unknown as { Module?: Partial<PartModule> }).Module;
+  return typeof mod?.kicadSymbolPartRead === 'function' && typeof mod.kicadSymbolPartApply === 'function' && typeof mod.kicadPluginEditStatus === 'function' ? (mod as PartModule) : null;
+}
+
+/** The symbol on screen (`{open: false}` when the symbol editor shows none, or is not open). */
+export function readPart(mod: PartModule, kind: 'symbol'): Record<string, unknown> {
+  if (kind !== 'symbol') throw partError('NO_EDITOR');
+  const answer = JSON.parse(mod.kicadSymbolPartRead()) as { ok?: boolean; code?: string } & Record<string, unknown>;
+  if (!answer.ok) {
+    if (answer.code === 'NO_EDITOR') return { open: false };
+    throw partError(answer.code ?? 'FAILED');
+  }
+  const { ok: _ok, ...part } = answer;
+  return part;
+}
+
+/** Applies the changed body and resolves once the undo step is made. */
+export async function applyPart(mod: PartModule, request: PartApplyRequest, signal: AbortSignal): Promise<{ status: 'applied'; rev: string }> {
+  signal.throwIfAborted();
+  if (request.kind !== 'symbol') throw partError('NO_EDITOR');
+  const started = JSON.parse(mod.kicadSymbolPartApply(JSON.stringify({ body: request.body, label: request.label, rev: request.rev })));
+  if (!started.ok || !Number.isSafeInteger(started.operation) || started.operation <= 0) throw partError(started.code ?? 'INVALID');
+  const id: number = started.operation;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: Error, outcome?: { status: 'applied'; rev: string }) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(poll);
+      clearTimeout(deadline);
+      signal.removeEventListener('abort', abort);
+      error ? reject(error) : resolve(outcome!);
+    };
+    // Only a queued apply can be withdrawn; one that started finishes and is one undo step.
+    const withdraw = (code: string) => {
+      if (mod.kicadCancelPluginEdit?.(id)) finish(Object.assign(new Error(code === 'TIMEOUT' ? 'The editor did not apply the change in time' : 'The change was cancelled'), { code }));
+      else if (code === 'TIMEOUT') finish(partError('STILL_RUNNING'));
+    };
+    const abort = () => withdraw('CANCELLED');
+    const deadline = setTimeout(() => withdraw('TIMEOUT'), 30000);
+    const poll = setInterval(() => {
+      try {
+        const result = JSON.parse(mod.kicadPluginEditStatus(id));
+        if (result.status === 'applied') finish(undefined, { status: 'applied', rev: String(result.rev ?? '') });
+        else if (result.status === 'error') finish(partError(result.code));
+        else if (result.status === 'cancelled') finish(Object.assign(new Error('The change was cancelled'), { code: 'CANCELLED' }));
+        else if (result.status !== 'queued') finish(Object.assign(new Error('The change expired'), { code: 'EXPIRED' }));
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error('The part could not be changed'));
+      }
+    }, 25);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  });
+}

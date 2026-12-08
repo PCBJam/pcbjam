@@ -8,6 +8,7 @@ import { getLocalSelection, subscribeLocalSelection } from '@/wasm/collab/local-
 import { inspectorSnapshot, type InspectorSnapshot } from './board-inspector-projection';
 import { placementModule, validatePlacement, placeClipboard } from './placement';
 import { applyEdit, editError, editModule, editSize, validateEdit } from './edits';
+import { applyPart, partError, partModule, readPart } from './part-edits';
 import { showPluginActivity } from '@/wasm/collab/presence';
 import { EDIT_LIMITS } from '@pcbjam/plugin-platform/api';
 import { selectModule, selectItems } from './selection';
@@ -270,6 +271,22 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
             const outcome = await applyEdit(mod, { ...edit, label: `${active.manifest.name}: ${edit.label}` }, signal).finally(done);
             setNotice(`${active.manifest.name} changed this ${tool === 'pcbnew' ? 'board' : 'sheet'}. Undo reverts it.`);
             return outcome;
+          },
+          // The part open in the symbol editor (also as a window of the schematic editor), on engines
+          // that have the bridge: read as shown, changed as one undo step, never saved from here.
+          // (The engine module can finish loading after the plugin mounts: looked up on every call.)
+          part: {
+            read: kind => { const mod = partModule(); return mod ? readPart(mod, kind) : { open: false }; },
+            apply: async (request, signal) => {
+              if (liveRef.current.readOnly) throw partError('READ_ONLY');
+              const mod = partModule();
+              if (!mod) throw partError('NO_EDITOR');
+              await authorizeOperation('library.apply');
+              signal.throwIfAborted();
+              const outcome = await applyPart(mod, { ...request, label: `${active.manifest.name}: ${request.label}` }, signal);
+              setNotice(`${active.manifest.name} changed the symbol in the symbol editor. Undo reverts it; it is not saved yet.`);
+              return outcome;
+            },
           },
           // plugins 0025 §5.4: KiCad's Update PCB, approved in this panel's own dialog.
           updatePcb: (request, signal) => updatePcb(request, signal, (changes, s) => requestUser<boolean>(s, finish => ({ kind: 'updatePcb', changes, finish }))),
