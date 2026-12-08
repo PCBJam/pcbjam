@@ -25,6 +25,7 @@ import { isHostedUi } from '@pcbjam/plugin-platform/hosted-ui-contract.mjs';
 import { approvalOrder } from '@pcbjam/shared';
 import { updatePcb } from './update-pcb';
 import { liveAccess } from '@/wasm/live-access';
+import { useThemeValue } from '@/lib/theme';
 import { pickPoint } from './pick-point';
 import { clearHighlight, highlight } from './highlight';
 import { frameView, hierarchyRefs } from './frame';
@@ -226,7 +227,7 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
           },
           openExternal: (proposal, signal) => requestUser<{status:'opened'|'cancelled'}>(signal,finish=>({kind:'external',url:proposal.url,site:proposal.site,finish,signal,authorize:()=>authorizeOperation('ui.openExternal')})),
           saveFile: (proposal, signal) => requestUser<{status:'download-requested'|'cancelled'}>(signal,finish=>({kind:'download',name:proposal.name,content:proposal.kind,bytes:proposal.bytes,finish,signal,authorize:()=>authorizeOperation(SAVE_METHODS[proposal.kind])})),
-          context: () => { const { tool, fileName, readOnly } = liveRef.current; return { tool, fileName, readOnly, canEditItems: !readOnly && !!editModule(), canSelectItems: !!selectModule(), canReadGeometry: tool === 'pcbnew' && !!geometryModule(), canPlaceItems: !readOnly && !!placementModule() && (!hostedPlugins || placementModule()?.kicadPluginPlacementVersion?.()===1) }; },
+          context: () => { const { tool, fileName, readOnly } = liveRef.current; return { tool, fileName, readOnly, theme: document.documentElement.classList.contains('dark') ? 'dark' as const : 'light' as const, canEditItems: !readOnly && !!editModule(), canSelectItems: !!selectModule(), canReadGeometry: tool === 'pcbnew' && !!geometryModule(), canPlaceItems: !readOnly && !!placementModule() && (!hostedPlugins || placementModule()?.kicadPluginPlacementVersion?.()===1) }; },
           selectItems: ids => selectItems(ids),
           // Guided tours + pointers (overlay-system 0003): drawn by the host with the plugin's name,
           // cleared when this instance stops (abort.signal).
@@ -300,6 +301,10 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
     return () => { abort.abort(); instance?.dispose(); instanceRef.current = undefined; providerRef.current = undefined; setSignIn(null); doc.off('update', changed); clearHighlight(); };
     // A persistent panel isn't restarted by a file, tool or read-only switch: it follows them below.
   }, [...(persistent ? [] : [doc, fileName, tool, readOnly]), persistent, attempt, selected, active?.digest, active?.generation, active?.enabled, project?.id, project?.scope, project?.name]);
+
+  // A plugin's page follows the editor's theme: told at its start (context, the frame's address), and here on a switch.
+  const theme = useThemeValue();
+  React.useEffect(() => { instanceRef.current?.emit?.('theme.changed', { theme }); }, [theme]);
 
   // plugins 0025 §5.3: the persistent panel follows the editor, and hears about selection and edits.
   React.useEffect(() => {
