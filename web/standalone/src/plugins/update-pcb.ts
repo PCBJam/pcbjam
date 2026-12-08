@@ -40,7 +40,7 @@ const failure = (error: unknown, fallback: string): UpdateError => {
 /** One native run, queued on KiCad's event loop; resolves with its report. */
 async function runNative(
   mod: UpdatePcbModule,
-  req: { dryRun: boolean; deleteUnused: boolean; expect?: string[] },
+  req: { dryRun: boolean; deleteUnused: boolean; relinkByReference?: boolean; expect?: string[] },
   opts: { timeoutMs: number; pollMs: number },
 ): Promise<NativeUpdate | UpdateError> {
   const receipt = JSON.parse(mod.kicadUpdatePcbFromSchematic(JSON.stringify(req))) as { ok: boolean; operation?: number; code?: string };
@@ -62,7 +62,7 @@ async function runNative(
 let running = false;
 
 export async function updatePcb(
-  req: { dryRun: boolean; deleteUnused: boolean },
+  req: { dryRun: boolean; deleteUnused: boolean; relinkByReference?: boolean },
   signal: AbortSignal,
   confirm: ConfirmUpdatePcb,
   opts: { deps?: TourDeps; timeoutMs?: number; pollMs?: number } = {},
@@ -79,7 +79,7 @@ export async function updatePcb(
 }
 
 async function once(
-  req: { dryRun: boolean; deleteUnused: boolean },
+  req: { dryRun: boolean; deleteUnused: boolean; relinkByReference?: boolean },
   signal: AbortSignal,
   confirm: ConfirmUpdatePcb,
   opts: { deps?: TourDeps; timeoutMs?: number; pollMs?: number },
@@ -91,6 +91,8 @@ async function once(
     return { error: 'This editor build cannot run Update PCB. Reload PCBJam.', code: 'NO_EDITOR' };
   }
   const native = mod as UpdatePcbModule;
+  // By reference, not by symbol id: for symbols that moved to another sheet (ai-chat 0035 §9).
+  const relink = req.relinkByReference ? { relinkByReference: true } : {};
   if (deps.openBusy()) return { error: 'The board is still loading', code: 'BUSY' };
   if (deps.modalDialogOpen()) return { error: 'Close the open dialog first', code: 'BUSY' };
   try {
@@ -100,7 +102,7 @@ async function once(
     let approvedRun: string[] | null = null;
     for (let round = 0; round < 3; round++) {
       if (signal.aborted) return { error: 'Update PCB cancelled', code: 'CANCELLED' };
-      const preview = await runNative(native, { dryRun: true, deleteUnused: req.deleteUnused }, timing);
+      const preview = await runNative(native, { dryRun: true, deleteUnused: req.deleteUnused, ...relink }, timing);
       if ('error' in preview) return preview;
       const needsApproval = pcbUpdateNeedsApproval(preview.report, preview.oddNames ?? null);
       if (req.dryRun) return { status: 'previewed', report: preview.report, needsApproval };
@@ -112,7 +114,7 @@ async function once(
       }
       if (asApproved && (!needsApproval.length || sameChanges(needsApproval, approved))) {
         if (signal.aborted) return { error: 'Update PCB cancelled', code: 'CANCELLED' };
-        const done = await runNative(native, { dryRun: false, deleteUnused: req.deleteUnused, expect: actions }, timing);
+        const done = await runNative(native, { dryRun: false, deleteUnused: req.deleteUnused, ...relink, expect: actions }, timing);
         if ('error' in done && done.code === 'CHANGED') continue;
         if ('error' in done) return done;
         return { status: 'applied', report: done.report, added: done.added, approved: needsApproval };

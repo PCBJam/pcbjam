@@ -57,6 +57,17 @@ describe('updatePcb', () => {
   const run = (req: { dryRun: boolean; deleteUnused?: boolean }, confirm = vi.fn(async () => true)) =>
     updatePcb({ deleteUnused: false, ...req }, signal(), confirm, { deps: deps(() => []), pollMs: 1 });
 
+  it('by reference when asked: the preview and the run both say so, and neither does otherwise', async () => {
+    const { mod } = updateEngine(() => [add]);
+    install(mod);
+    const sent = () => mod.kicadUpdatePcbFromSchematic.mock.calls.map(([json]) => (JSON.parse(json) as { relinkByReference?: boolean }).relinkByReference);
+    await updatePcb({ dryRun: false, deleteUnused: false, relinkByReference: true }, signal(), vi.fn(async () => true), { deps: deps(() => []), pollMs: 1 });
+    expect(sent()).toEqual([true, true]);
+    mod.kicadUpdatePcbFromSchematic.mockClear();
+    await run({ dryRun: false });
+    expect(sent()).toEqual([undefined, undefined]);
+  });
+
   it("previews: KiCad's report, and what would need the person's approval", async () => {
     const { mod, runs } = updateEngine(() => [add, remove]);
     install(mod);

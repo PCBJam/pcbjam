@@ -99,7 +99,7 @@ export interface PackageHost {
       network?: boolean;
       editItems?(proposal: { method: 'board.edit' | 'schematic.edit'; label: string; upsert: { sexpr: string }[]; remove: string[]; libSymbols?: string[] }, signal: AbortSignal): Promise<{ status: 'applied'; added: string[]; changed: string[]; removed: string[] } | { status: 'cancelled' }>;
       // plugins 0025 §5.4: Update PCB (approved in the editor), a clicked point, another file.
-      updatePcb?(request: { dryRun: boolean; deleteUnused: boolean }, signal: AbortSignal): Promise<unknown>;
+      updatePcb?(request: { dryRun: boolean; deleteUnused: boolean; relinkByReference?: boolean }, signal: AbortSignal): Promise<unknown>;
       pickPoint?(prompt: string, signal: AbortSignal): Promise<{ x: number; y: number } | null>;
       openFile?(path: string, signal: AbortSignal): Promise<{ status: 'opened' | 'cancelled' }>;
       /** The editor's live simulation (wasm/live-access.ts). */
