@@ -6,7 +6,6 @@ import { test, expect, type Page, type Route } from '@playwright/test';
 import { openSimulationMenu } from './overlay-menu';
 import { clickByLabel, clickMenuBarItem, clickMenuItemByText, waitForRegistry, waitUntil } from '../e2e/utils/element-tracker';
 import { parseSexpr, printSexpr, type SNode } from '../../web/pcbjam-shared/src/sexpr';
-import { withFirmware } from '../../web/standalone/src/wasm/chip-firmware';
 import { ESP32S3, mergedImage } from '../../web/standalone/src/wasm/test-utils/esp-images';
 
 /**
@@ -492,6 +491,10 @@ test.describe('live simulation: a board with its firmware, KiCad without a brows
     // Nothing here opens a page: once is enough, in the project `npm run test:web` and CI both run.
     test.skip(test.info().project.name !== 'web-firefox', 'runs once, in web-firefox');
     test.setTimeout(300000);
+    // The app's own writer, loaded here: it needs the web packages, which CI installs after it
+    // lists the tests (tools/lint-ci-coverage.ts loads every spec file). require(), as import()
+    // takes Node's ESM loader, which cannot read the shared package.
+    const { withFirmware } = require('../../web/standalone/src/wasm/chip-firmware') as typeof import('../../web/standalone/src/wasm/chip-firmware');
     const dir = test.info().outputPath('kicad');
     fs.mkdirSync(dir, { recursive: true });
 
