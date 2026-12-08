@@ -160,6 +160,7 @@ export async function ngspiceCommand(requestPath: string | undefined, outPath: s
   const req = JSON.parse(await readFile(requestPath, "utf8")) as NgspiceRequest;
   const result = await runNgspice(req);
   await writeFile(outPath, JSON.stringify(result));
-  process.stderr.write(`pcbjam-tools: ngspice ${result.ok ? `ok, ${result.rows} rows` : `${result.ended}: ${result.error}`} (${result.ms} ms)\n`);
+  // What ended the run, not ngspice's words: those name nets and parts, and this line is kept as the job's summary.
+  process.stderr.write(`pcbjam-tools: ngspice ${result.ok ? `ok, ${result.rows} rows` : `ended: ${result.ended}`} (${result.ms} ms)\n`);
   return 0;
 }
