@@ -119,6 +119,7 @@ import { giveFirmware, giveSetting, type ChipFirmware } from "@/wasm/chip-firmwa
 import type { PartSetting } from "@pcbjam/shared/sim-library";
 import { applyEdit, editError, editModule, validateEdit } from "@/plugins/edits";
 import { createLiveSession, hasToolbarButton, type LiveReport, type LiveSession, type LiveSessionState } from "@/wasm/live-session";
+import { registerLiveSession } from "@/wasm/live-access";
 import { tonesFor } from "@/wasm/live-sound";
 import { hasSimPlaces } from "@/wasm/live-overlay";
 import { AI_CHAT_PLUGIN, localPluginLab, pluginKey, pluginPanelKey, usePluginCatalog, type PluginView } from "@/plugins/plugin-catalog";
@@ -2492,7 +2493,10 @@ export function WasmTool({
       log: (msg) => append(`[live-sim] ${msg}`),
     });
     setLiveSession(session);
+    // A plugin reads and drives the same session (pcbjam.simulation.*): the person is told what it did.
+    const unregister = registerLiveSession(session, (text) => toast.info(`A plugin ${text}.`, { duration: 6_000, testId: "live-sim-plugin" }));
     return () => {
+      unregister();
       session.dispose();
       setLiveSession(null);
       setLiveState("idle");

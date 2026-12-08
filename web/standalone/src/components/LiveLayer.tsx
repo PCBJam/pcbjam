@@ -42,7 +42,6 @@ import type { LiveFrame } from "@/wasm/live-engine";
 import {
   countValue,
   fixedValue,
-  createInputSender,
   formatValue,
   leftOutFor,
   readPlaces,
@@ -58,6 +57,7 @@ import {
   sliderText,
   soundRings,
 } from "@/wasm/live-overlay";
+import { liveSetValues, onLiveSetValues, setLiveInput } from "@/wasm/live-access";
 import type { LiveSession } from "@/wasm/live-session";
 import { toneHz } from "@/wasm/live-sound";
 import { loadTagShifts, saveTagShifts, shiftBox, tagScale, withTagShift, type TagShift, type TagShifts } from "@/wasm/live-tag-places";
@@ -916,17 +916,15 @@ export function LiveLayer({ session, mod, log = noLog, project }: LiveLayerProps
   const dialogOpen = useDialogOpen();
 
   const updaters = React.useMemo<Updaters>(() => new Map(), []);
-  const [set, setSet] = React.useState<Readonly<Record<string, number>>>({});
-  const setInput = React.useMemo(() => {
-    const send = createInputSender(
-      (vector, value) => session.engine.setInput(vector, value),
-      (text) => log(`live layer: an input was not set: ${text}`),
-    );
-    return (vector: string, value: number) => {
-      setSet((was) => (was[vector] === value ? was : { ...was, [vector]: value }));
-      send(vector, value);
-    };
-  }, [session, log]);
+  // The values that were set, here or by a plugin (wasm/live-access.ts): one list for both.
+  const set = React.useSyncExternalStore(
+    React.useCallback((changed: () => void) => onLiveSetValues(session, changed), [session]),
+    () => liveSetValues(session),
+  );
+  const setInput = React.useMemo(
+    () => (vector: string, value: number) => setLiveInput(session, vector, value, (text) => log(`live layer: an input was not set: ${text}`)),
+    [session, log],
+  );
 
   // Every look at the circuit, to the widgets that show a value.
   React.useEffect(() => {

@@ -102,6 +102,8 @@ export interface PackageHost {
       updatePcb?(request: { dryRun: boolean; deleteUnused: boolean }, signal: AbortSignal): Promise<unknown>;
       pickPoint?(prompt: string, signal: AbortSignal): Promise<{ x: number; y: number } | null>;
       openFile?(path: string, signal: AbortSignal): Promise<{ status: 'opened' | 'cancelled' }>;
+      /** The editor's live simulation (wasm/live-access.ts). */
+      simulation?: typeof import("@/wasm/live-access").liveAccess;
       highlight?(request: { ids: string[]; nets: string[]; durationMs: number }): Promise<{ highlighted: string[]; missing: string[]; nets: string[]; missingNets: string[] }>;
       frame?(request: { x?: number; y?: number; halfW?: number; halfH?: number; refs?: string[]; file?: string }): Promise<{ framed: { x: number; y: number; halfW: number; halfH: number } | null; ids: string[]; missing: string[]; sheet?: string }>;
       hashServing?: { userId: string; uiOrigin: string; placementEnabled: boolean; editsEnabled?: boolean };

@@ -24,6 +24,7 @@ import { providerPermissions } from '@pcbjam/plugin-platform/remote-provider-con
 import { isHostedUi } from '@pcbjam/plugin-platform/hosted-ui-contract.mjs';
 import { approvalOrder } from '@pcbjam/shared';
 import { updatePcb } from './update-pcb';
+import { liveAccess } from '@/wasm/live-access';
 import { pickPoint } from './pick-point';
 import { clearHighlight, highlight } from './highlight';
 import { frameView, hierarchyRefs } from './frame';
@@ -273,6 +274,7 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
           updatePcb: (request, signal) => updatePcb(request, signal, (changes, s) => requestUser<boolean>(s, finish => ({ kind: 'updatePcb', changes, finish }))),
           pickPoint: (prompt, signal) => pickPoint(prompt, liveRef.current.tool, signal),
           highlight: async (request) => highlight(request),
+          simulation: liveAccess,
           frame: async (request) => frameView(request, liveRef.current.tool),
           openFile: async (path, signal) => {
             if (!await requestUser<boolean>(signal, finish => ({ kind: 'openFile', path, finish }))) return { status: 'cancelled' as const };
