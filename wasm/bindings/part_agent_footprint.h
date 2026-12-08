@@ -1,0 +1,423 @@
+/*
+ * The page's bridge into the footprint editor (ai-chat 0034 G3, footprint side): an
+ * assistant reads the footprint on screen and applies a changed one as a single undo
+ * step. Nothing is saved; Save stays the person's.
+ *
+ *  - kicadFootprintPartRead():  the footprint in the editor as .kicad_mod text, its
+ *    library and name, whether it has unsaved changes, whether its library can be
+ *    written, the uuids of the selected items, and `rev`, a hash of the text.
+ *  - kicadFootprintPartApply( json ): {body, label, rev}. Brings the footprint on screen
+ *    to `body` (same name) when the editor still shows what `rev` was read from, as ONE
+ *    board commit that holds only what changed: an item of `body` whose uuid is on screen
+ *    is changed in place when its text differs and left alone when it does not; an item
+ *    with no such uuid is added; an item on screen that `body` lacks is removed. So the
+ *    selection and the view of untouched items stay. Pads, graphics, texts and fields are
+ *    handled; zones and groups are left as they are. Runs on the apply queue; the result
+ *    is polled with kicadPluginEditStatus (plugin_edits.h).
+ *
+ * The frame is found through the Kiway (pcbjam_part_copy::footprintEditor), so this works
+ * for the standalone footprint editor and for one opened from the board editor.
+ *
+ * Included by pcbnew_embind.cpp only (see part_agent_symbol.h for the symbol side). No
+ * KiCad file is touched.
+ */
+
+#pragma once
+
+#ifdef __EMSCRIPTEN__
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <board.h>
+#include <board_commit.h>
+#include <footprint.h>
+#include <footprint_edit_frame.h>
+#include <footprint_library_adapter.h>
+#include <lib_id.h>
+#include <pad.h>
+#include <pcb_field.h>
+#include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
+#include <pcbjam_read_only.h>
+#include <project_pcb.h>
+#include <tool/tool_manager.h>
+#include <tools/pcb_selection_tool.h>
+#include <view/view.h>
+
+#include "collab_common.h"
+#include "open_gate.h"
+#include "part_copy_common.h"
+#include "part_copy_footprint.h"
+#include "plugin_edits.h"
+
+namespace pcbjam_part_agent_fp {
+
+constexpr size_t MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+/** FNV-1a 64 of a body, as hex: what a read was made from. */
+inline std::string revOf( const std::string& aBody )
+{
+    uint64_t h = 1469598103934665603ULL;
+
+    for( unsigned char c : aBody )
+    {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+
+    char out[17];
+    snprintf( out, sizeof( out ), "%016llx", static_cast<unsigned long long>( h ) );
+    return out;
+}
+
+inline nlohmann::json refusal( const char* aCode )
+{
+    return nlohmann::json{ { "ok", false }, { "code", aCode } };
+}
+
+inline FOOTPRINT* shownFootprint( FOOTPRINT_EDIT_FRAME* aFrame )
+{
+    return aFrame && aFrame->GetBoard() ? aFrame->GetBoard()->GetFirstFootprint() : nullptr;
+}
+
+/** A board item as KiCad writes it into a library file. */
+inline std::string textOf( const BOARD_ITEM* aItem )
+{
+    PCB_IO_KICAD_SEXPR pi( CTL_FOR_LIBRARY );
+    pi.Format( aItem );
+    return pi.GetStringOutput( false );
+}
+
+inline std::string footprintRead()
+{
+    using namespace pcbjam_part_copy;
+    using nlohmann::json;
+
+    FOOTPRINT_EDIT_FRAME* fr = footprintEditor();
+
+    if( !fr )
+        return refusal( "NO_EDITOR" ).dump();
+
+    FOOTPRINT* fp = shownFootprint( fr );
+
+    if( !fp )
+        return json{ { "ok", true }, { "open", false } }.dump();
+
+    std::string body;
+
+    try
+    {
+        body = textOf( fp );
+    }
+    catch( ... )
+    {
+        return refusal( "FAILED" ).dump();
+    }
+
+    const LIB_ID   id = fp->GetFPID();
+    const wxString lib = id.GetLibNickname();
+    const bool     fromBoard = fr->IsCurrentFPFromBoard();
+    bool           writable = false;
+
+    if( !fromBoard && !lib.empty() )
+    {
+        try
+        {
+            writable = PROJECT_PCB::FootprintLibAdapter( &fr->Prj() )->IsFootprintLibWritable( lib );
+        }
+        catch( ... )
+        {
+        }
+    }
+
+    json selected = json::array();
+
+    if( TOOL_MANAGER* tools = fr->GetToolManager() )
+    {
+        if( PCB_SELECTION_TOOL* sel = tools->GetTool<PCB_SELECTION_TOOL>() )
+        {
+            for( EDA_ITEM* item : sel->GetSelection() )
+            {
+                if( item )
+                    selected.push_back( std::string( item->m_Uuid.AsString().ToUTF8() ) );
+            }
+        }
+    }
+
+    return json{ { "ok", true },
+                 { "open", true },
+                 { "kind", "footprint" },
+                 { "lib", std::string( lib.ToUTF8() ) },
+                 { "name", std::string( wxString( id.GetLibItemName() ).ToUTF8() ) },
+                 { "fromBoard", fromBoard },
+                 { "modified", fr->IsContentModified() },
+                 { "readOnly", fromBoard ? false : !writable },
+                 { "body", body },
+                 { "rev", revOf( body ) },
+                 { "selection", selected } }
+            .dump();
+}
+
+/** Every pad, graphic, text and field of a footprint by its uuid. */
+inline std::map<KIID, BOARD_ITEM*> childrenOf( FOOTPRINT* aFootprint )
+{
+    std::map<KIID, BOARD_ITEM*> out;
+
+    for( PCB_FIELD* field : aFootprint->GetFields() )
+    {
+        if( field )
+            out[field->m_Uuid] = field;
+    }
+
+    for( BOARD_ITEM* item : aFootprint->GraphicalItems() )
+        out[item->m_Uuid] = item;
+
+    for( PAD* pad : aFootprint->Pads() )
+        out[pad->m_Uuid] = pad;
+
+    return out;
+}
+
+inline nlohmann::json doFootprintApply( const std::string& aBody, const wxString& aLabel,
+                                        const std::string& aRev, const LIB_ID& aId )
+{
+    using namespace pcbjam_part_copy;
+    using pcbjam_plugin_edit::error;
+
+    FOOTPRINT_EDIT_FRAME* fr = footprintEditor();
+    FOOTPRINT*            cur = shownFootprint( fr );
+
+    if( !cur )
+        return error( "NO_EDITOR" );
+
+    // The person may have opened another footprint, or edited this one, since the read.
+    if( cur->GetFPID() != aId || revOf( textOf( cur ) ) != aRev )
+        return error( "STALE" );
+
+    if( !fr->ToolStackIsEmpty() )
+        return error( "TOOL_ACTIVE" );
+
+    std::unique_ptr<FOOTPRINT> next;
+
+    try
+    {
+        PCB_IO_KICAD_SEXPR pi( CTL_FOR_LIBRARY );
+        next.reset( dynamic_cast<FOOTPRINT*>( pi.Parse( wxString::FromUTF8( aBody ) ) ) );
+    }
+    catch( ... )
+    {
+        return error( "INVALID" );
+    }
+
+    if( !next || next->GetFPID().GetLibItemName() != aId.GetLibItemName() )
+        return error( "INVALID" );
+
+    std::map<KIID, BOARD_ITEM*> have = childrenOf( cur );
+    std::map<KIID, BOARD_ITEM*> want = childrenOf( next.get() );
+
+    KIGFX::VIEW*             view = fr->GetCanvas() ? fr->GetCanvas()->GetView() : nullptr;
+    BOARD_COMMIT             commit( fr );
+    std::vector<BOARD_ITEM*> oldImages;
+    int                      added = 0, changed = 0, removed = 0;
+
+    for( auto& [id, item] : have )
+    {
+        // The four fields every footprint has are never removed, only changed.
+        if( want.count( id ) || ( item->Type() == PCB_FIELD_T && static_cast<PCB_FIELD*>( item )->IsMandatory() ) )
+            continue;
+
+        commit.Remove( item );          // the undo stack owns it now
+        removed++;
+    }
+
+    for( auto& [id, item] : want )
+    {
+        auto at = have.find( id );
+
+        if( at == have.end() )
+        {
+            // A new item: out of the parsed footprint, into the one on screen.
+            next->Remove( item );
+            item->SetParent( cur );
+            commit.Add( item );
+            added++;
+            continue;
+        }
+
+        BOARD_ITEM* existing = at->second;
+
+        if( existing->Type() != item->Type() || textOf( existing ) == textOf( item ) )
+            continue;
+
+        // In place: the live object keeps its identity, so the selection and earlier undo
+        // steps that point at it stay valid (as the board's plugin edit does).
+        commit.Modify( existing );
+
+        if( view )
+            view->Remove( existing );
+
+        next->Remove( item );
+        item->SetParent( cur );
+        existing->SwapItemData( item );
+
+        if( view )
+            view->Add( existing );
+
+        oldImages.push_back( item );
+        changed++;
+    }
+
+    if( added + changed + removed == 0 )
+        return nlohmann::json{ { "status", "applied" }, { "added", 0 }, { "changed", 0 }, { "removed", 0 }, { "rev", aRev } };
+
+    commit.Push( aLabel );
+
+    for( BOARD_ITEM* old : oldImages )
+        delete old;
+
+    FOOTPRINT* now = shownFootprint( fr );
+
+    return nlohmann::json{ { "status", "applied" },
+                           { "added", added },
+                           { "changed", changed },
+                           { "removed", removed },
+                           { "rev", now ? revOf( textOf( now ) ) : std::string() } };
+}
+
+inline std::string footprintApply( std::string aJson )
+{
+    using namespace pcbjam_part_copy;
+    using nlohmann::json;
+
+    const json req = json::parse( aJson, nullptr, /*allow_exceptions*/ false );
+
+    if( req.is_discarded() || !req.is_object() || !req.value( "body", json() ).is_string()
+            || !req.value( "label", json() ).is_string() || !req.value( "rev", json() ).is_string() )
+    {
+        return refusal( "INVALID" ).dump();
+    }
+
+    const std::string body = req["body"].get<std::string>();
+    const std::string label = req["label"].get<std::string>();
+    const std::string rev = req["rev"].get<std::string>();
+
+    if( body.empty() || body.size() > MAX_BODY_BYTES || body.find( '\0' ) != std::string::npos
+            || label.empty() || label.size() > pcbjam_plugin_edit::MAX_LABEL )
+    {
+        return refusal( "INVALID" ).dump();
+    }
+
+    if( PCBJAM_READ_ONLY::IsReadOnly() )
+        return refusal( "READ_ONLY" ).dump();
+
+    if( pcbjam_open::busy() )
+        return refusal( "BUSY" ).dump();
+
+    FOOTPRINT_EDIT_FRAME* fr = footprintEditor();
+    FOOTPRINT*            cur = shownFootprint( fr );
+
+    if( !cur )
+        return refusal( "NO_EDITOR" ).dump();
+
+    const int operation = pcbjam_plugin_edit::begin();
+
+    if( !operation )
+        return refusal( "EDIT_PENDING" ).dump();
+
+    // Named now: the queued body must not act on whatever is on screen when it runs.
+    const LIB_ID id = cur->GetFPID();
+
+    pcbjam_collab::runOnCoroutine( fr,
+            [body, label, rev, id, operation]()
+            {
+                if( !pcbjam_plugin_edit::start( operation ) )
+                    return;
+
+                json result;
+
+                try
+                {
+                    result = doFootprintApply( body, wxString::FromUTF8( label ), rev, id );
+                }
+                catch( ... )
+                {
+                    result = pcbjam_plugin_edit::error( "FAILED" );
+                }
+
+                pcbjam_plugin_edit::finish( operation, result );
+            } );
+
+    return json{ { "ok", true }, { "operation", operation } }.dump();
+}
+
+/** Open a library footprint in the editor. Refused while the one on screen has unsaved changes. */
+inline std::string footprintOpen( std::string aLib, std::string aName )
+{
+    using namespace pcbjam_part_copy;
+    using nlohmann::json;
+
+    if( aLib.empty() || aName.empty() || aLib.size() > 400 || aName.size() > 400 )
+        return refusal( "INVALID" ).dump();
+
+    if( pcbjam_open::busy() )
+        return refusal( "BUSY" ).dump();
+
+    FOOTPRINT_EDIT_FRAME* fr = footprintEditor();
+
+    if( !fr )
+        return refusal( "NO_EDITOR" ).dump();
+
+    if( shownFootprint( fr ) && fr->IsContentModified() )
+        return refusal( "MODIFIED" ).dump();
+
+    const int operation = pcbjam_plugin_edit::begin();
+
+    if( !operation )
+        return refusal( "EDIT_PENDING" ).dump();
+
+    const LIB_ID id( wxString::FromUTF8( aLib ), wxString::FromUTF8( aName ) );
+
+    pcbjam_collab::runOnCoroutine( fr,
+            [id, operation]()
+            {
+                if( !pcbjam_plugin_edit::start( operation ) )
+                    return;
+
+                json result = pcbjam_plugin_edit::error( "NOT_FOUND" );
+
+                try
+                {
+                    FOOTPRINT_EDIT_FRAME* frame = footprintEditor();
+
+                    if( frame )
+                    {
+                        frame->LoadFootprintFromLibrary( id );
+
+                        FOOTPRINT* fp = shownFootprint( frame );
+
+                        if( fp && fp->GetFPID() == id )
+                        {
+                            result = json{ { "status", "applied" }, { "added", 0 }, { "changed", 0 },
+                                           { "removed", 0 } };
+                        }
+                    }
+                }
+                catch( ... )
+                {
+                    result = pcbjam_plugin_edit::error( "FAILED" );
+                }
+
+                pcbjam_plugin_edit::finish( operation, result );
+            } );
+
+    return json{ { "ok", true }, { "operation", operation } }.dump();
+}
+
+} // namespace pcbjam_part_agent_fp
+
+#endif // __EMSCRIPTEN__

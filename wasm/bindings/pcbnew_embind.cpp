@@ -98,6 +98,7 @@
 #include "pcbjam_theme.h"
 #include "pcbjam_libs_reload.h"
 #include "part_copy_footprint.h"
+#include "part_agent_footprint.h"
 #include <page_info.h>
 #include <title_block.h>
 #include <algorithm>
@@ -4664,6 +4665,12 @@ EMSCRIPTEN_BINDINGS(pcbnew) {
     function("kicadFabExport", &pcbFabExport);
     // libs 0031: open a part's team-library copy (tool-unique name, merged-image safe).
     function("kicadFootprintEditorOpenCopy", &footprintEditorOpenCopy);
+    // ai-chat 0034: an assistant reads the footprint editor's footprint (with the selection) and
+    // applies a changed one as one commit of only what changed (tool-unique names, merged-image
+    // safe). The apply's result is polled with kicadPluginEditStatus.
+    function("kicadFootprintPartRead", &pcbjam_part_agent_fp::footprintRead);
+    function("kicadFootprintPartApply", &pcbjam_part_agent_fp::footprintApply);
+    function("kicadFootprintPartOpen", &pcbjam_part_agent_fp::footprintOpen);
 #ifndef KICAD_MERGED_EMBIND
     // Placed-footprint usage + update-from-library (libs 0017 §2c/2d).
     function("kicadLibsFootprintUsage", &pcbLibsFootprintUsage);
