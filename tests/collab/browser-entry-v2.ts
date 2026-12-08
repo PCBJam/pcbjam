@@ -21,6 +21,7 @@ import {
   docToFile,
   docToY,
   driftDocDelta,
+  upgradeLayoutFormatToY,
   fileToDoc,
   isEmptyKicadDelta,
   yToDoc,
@@ -150,6 +151,30 @@ function driftReport(saveFn: string, scratchPath: string): DriftSummary | null {
   };
 }
 
+/**
+ * The header upgrade drift-detect runs before it compares (and once soon after
+ * open): the editor's save decides the doc's file format when the doc's is
+ * older. Same shared primitive, same reason for replicating as driftReport.
+ */
+function upgradeFormat(saveFn: string, scratchPath: string): boolean {
+  const w = window as unknown as {
+    Module: Record<string, (p: string) => void>;
+    FS: { readFile(p: string, o: { encoding: "utf8" }): string; unlink(p: string): void };
+  };
+  w.Module[saveFn]!(scratchPath);
+  let text: string;
+  try {
+    text = w.FS.readFile(scratchPath, { encoding: "utf8" });
+  } finally {
+    try {
+      w.FS.unlink(scratchPath);
+    } catch {
+      /* scratch cleanup is best-effort */
+    }
+  }
+  return upgradeLayoutFormatToY(fileToDoc(text), handle().doc, "format-upgrade");
+}
+
 declare global {
   interface Window {
     KicadCollabV2?: {
@@ -157,8 +182,9 @@ declare global {
       renderActiveDoc: typeof renderActiveDoc;
       singleSeedRender: typeof singleSeedRender;
       driftReport: typeof driftReport;
+      upgradeFormat: typeof upgradeFormat;
     };
   }
 }
 
-window.KicadCollabV2 = { start, renderActiveDoc, singleSeedRender, driftReport };
+window.KicadCollabV2 = { start, renderActiveDoc, singleSeedRender, driftReport, upgradeFormat };

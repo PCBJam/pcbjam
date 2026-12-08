@@ -12,6 +12,13 @@
  * which serialize the current model to a scratch MEMFS path using the same writer
  * File→Save uses but WITHOUT firing `kicadCollab.onSave` — so a drift check never
  * looks like a user save (no upload, no peer-tab dirty flag).
+ *
+ * Format upgrade: a document stored in an older KiCad format has its items
+ * rewritten in this editor's form at open, but keeps the old header in the
+ * Y.Doc. Before comparing, the check brings the header up to the editor's
+ * format (`upgradeLayoutFormatToY`), and one early pass does it soon after
+ * open when the header says the doc is older, so the mix does not live until
+ * the first check.
  */
 import {
   compareDriftLayouts,
@@ -19,7 +26,12 @@ import {
   driftDocDelta,
   fileToDoc,
   isEmptyKicadDelta,
+  type KicadDoc,
+  layoutFormatVersion,
+  type Slot,
   type Tool,
+  upgradeLayoutFormatToY,
+  Y_KDOC_LAYOUT,
   ydocSexprVersion,
   yToDoc,
 } from "@pcbjam/shared";
@@ -40,7 +52,17 @@ interface DriftModule {
   kicadSaveBoard?(path: string): void;
   kicadSaveSchematic?(path: string): void;
   kicadSaveDrawingSheet?(path: string): void;
+  /** The editor's header with its `(version N)`: a cheap way to learn the format it writes. */
+  kicadCollabHeaderText?(): string;
+  kicadSchHeaderText?(): string;
 }
+
+/** Transaction origin of the header upgrade (a local write, like a save's layout sync). */
+export const FORMAT_UPGRADE_ORIGIN = "format-upgrade";
+
+/** How long the early upgrade pass waits for the apply queue to go idle. */
+const UPGRADE_RETRY_MS = 1000;
+const UPGRADE_MAX_TRIES = 60;
 
 export interface DriftDetectOptions {
   doc: Y.Doc;
@@ -124,12 +146,11 @@ export function startDriftDetection(opts: DriftDetectOptions): DriftDetector {
   // and return the report body (or null when there's no drift, the drift is
   // unchanged since the last report, or the session cap is spent). Being fully
   // synchronous is what lets the session-end check finish during page unload.
-  function computeDrift(): DriftReportBody | null {
-    // Defer while collab apply work is in flight (0008 finding #10b): a save
-    // on the bare embind stack during a parked apply coroutine mis-dispatches
-    // (table index OOB). The next Y-update trigger retries.
-    const busy = (opts.mod as { kicadCollabBusy?: () => boolean }).kicadCollabBusy;
-    if (busy?.()) return null;
+  const isBusy = (): boolean =>
+    (opts.mod as { kicadCollabBusy?: () => boolean }).kicadCollabBusy?.() === true;
+
+  /** What the editor would save right now, or null when it cannot be read. Never while busy. */
+  function serialize(): KicadDoc | null {
     save(scratchPath);
     let text: unknown;
     try {
@@ -141,9 +162,24 @@ export function startDriftDetection(opts: DriftDetectOptions): DriftDetector {
         /* scratch cleanup is best-effort */
       }
     }
-    if (typeof text !== "string") return null;
+    return typeof text === "string" ? fileToDoc(text) : null;
+  }
 
-    const wasmDoc = fileToDoc(text);
+  /** Old header over new items: make the header the editor's (see the module header). */
+  function upgradeFormat(wasmDoc: KicadDoc): void {
+    if (upgradeLayoutFormatToY(wasmDoc, opts.doc, FORMAT_UPGRADE_ORIGIN)) {
+      log(`[drift] ${opts.targetPath}: header upgraded to the editor's file format`);
+    }
+  }
+
+  function computeDrift(): DriftReportBody | null {
+    // Defer while collab apply work is in flight (0008 finding #10b): a save
+    // on the bare embind stack during a parked apply coroutine mis-dispatches
+    // (table index OOB). The next Y-update trigger retries.
+    if (isBusy()) return null;
+    const wasmDoc = serialize();
+    if (!wasmDoc) return null;
+    upgradeFormat(wasmDoc);
     const ydocDoc = yToDoc(opts.doc);
     // Order-only differences go to `diff.reordered` / `layoutReordered`: y-sexpr
     // v2 reorders legitimately, so they are noise, not divergence (kicad-delta.ts).
@@ -216,10 +252,43 @@ export function startDriftDetection(opts: DriftDetectOptions): DriftDetector {
   };
   window.addEventListener("beforeunload", onBeforeUnload);
 
+  // The early upgrade pass. Cheap test first (the header text, no full save):
+  // only a doc whose header is older than the editor's format pays for a save.
+  let upgradeTimer: ReturnType<typeof setTimeout> | undefined;
+  const editorFormatVersion = (): number | undefined => {
+    try {
+      const text = opts.tool === "pcbnew" ? opts.mod.kicadCollabHeaderText?.() : opts.mod.kicadSchHeaderText?.();
+      const m = text ? /\(version (\d+)\)/.exec(text) : null;
+      return m ? Number(m[1]) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const upgradePass = (triesLeft: number): void => {
+    upgradeTimer = undefined;
+    if (stopped) return;
+    if (isBusy() || inFlight) {
+      if (triesLeft > 0) upgradeTimer = setTimeout(() => upgradePass(triesLeft - 1), UPGRADE_RETRY_MS);
+      return;
+    }
+    try {
+      const wasmDoc = serialize();
+      if (wasmDoc) upgradeFormat(wasmDoc);
+    } catch (e) {
+      log(`[drift] format upgrade failed: ${String(e)}`);
+    }
+  };
+  const roomVersion = layoutFormatVersion(opts.doc.getArray<Slot>(Y_KDOC_LAYOUT).toArray());
+  const editorVersion = editorFormatVersion();
+  if (roomVersion !== undefined && editorVersion !== undefined && roomVersion < editorVersion) {
+    upgradeTimer = setTimeout(() => upgradePass(UPGRADE_MAX_TRIES), 0);
+  }
+
   log(`[drift] on for ${opts.targetPath} (every ${everyN} edits + at session end)`);
   return {
     stop(): void {
       stopped = true;
+      if (upgradeTimer) clearTimeout(upgradeTimer);
       opts.doc.off("update", onUpdate);
       window.removeEventListener("beforeunload", onBeforeUnload);
     },
