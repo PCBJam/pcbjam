@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Publish the @pcbjam/kicad-tools CLI package (mcp 0004 §11.5) to the CDN as
 // an npm tarball — no npm registry. Run AFTER publish-wasm.mjs: it pins the
-// package manifest to the kicad_tools + occ_service versions publish-wasm
+// package manifest to the kicad_tools, occ_service and ngspice_service versions publish-wasm
 // just wrote to <prefix>/registry.json (with each file's sha256 from their
 // meta.json), packs the package, then uploads
 //
@@ -65,7 +65,7 @@ function main() {
   const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8"));
   if (a.version) pkg.version = a.version;
   const tools = {};
-  for (const tool of ["kicad_tools", "occ_service"]) {
+  for (const tool of ["kicad_tools", "occ_service", "ngspice_service"]) {
     const ver = registry.tools[tool]?.version;
     if (!ver) throw new Error(`${tool} is not in ${a.prefix}/registry.json`);
     const meta = store.getJSON(`${a.prefix}/${tool}/${ver}/meta.json`);

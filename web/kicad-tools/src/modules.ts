@@ -1,7 +1,7 @@
 /**
  * Where the WebAssembly modules come from (mcp 0004 §11.5):
  *   1. KICAD_TOOLS_WASM_DIR — a directory holding kicad_tools.{js,wasm} (and
- *      occ_service.{js,wasm}): the runner image, a local build;
+ *      occ_service.{js,wasm}, ngspice_service.{js,wasm}): the runner image, a local build;
  *   2. the user cache (~/.cache/pcbjam/wasm/<tool>/<version>/), filled from
  *   3. the CDN, pinned by manifest.json (version + sha256 per file), checked
  *      before use.
@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 /** src/ or dist/ — both sit one level below the package root. */
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-export type Tool = "kicad_tools" | "occ_service";
+export type Tool = "kicad_tools" | "occ_service" | "ngspice_service";
 
 export interface ToolPin {
   ver: string;

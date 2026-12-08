@@ -22,6 +22,7 @@ import { boardShot, schematicShot, type Options } from "./commands.ts";
 import { runKicadTools } from "./kicad-tools.ts";
 import { board3dShot } from "./shot3d.ts";
 import { fetchAll, moduleDir, readManifest } from "./modules.ts";
+import { ngspiceCommand } from "./ngspice.ts";
 import { stepExport } from "./step.ts";
 
 function options(argv: string[]): { opts: Options; rest: string[] } {
@@ -40,7 +41,7 @@ async function main(): Promise<number> {
   const [cmd, ...argv] = process.argv.slice(2);
   if (!cmd || cmd === "help" || cmd === "-h") {
     process.stderr.write(
-      "usage: pcbjam-tools <kicad_tools flags…> | board-shot | schematic-shot | board-3d-shot | step | fetch | where — see the README\n",
+      "usage: pcbjam-tools <kicad_tools flags…> | board-shot | schematic-shot | board-3d-shot | step | ngspice | fetch | where — see the README\n",
     );
     return 2;
   }
@@ -56,6 +57,8 @@ async function main(): Promise<number> {
       return board3dShot(rest[0], rest[1], opts);
     case "step":
       return stepExport(rest[0], rest[1], opts);
+    case "ngspice":
+      return ngspiceCommand(rest[0], rest[1]);
     case "fetch": {
       const versions = await fetchAll(opts.to);
       process.stderr.write(`pcbjam-tools: ${Object.entries(versions).map(([t, v]) => `${t} ${v}`).join(", ")}${opts.to ? ` -> ${opts.to}` : ""}\n`);
