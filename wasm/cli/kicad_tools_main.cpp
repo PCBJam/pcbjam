@@ -41,6 +41,7 @@
  *                       the loop completed)
  *     kicad_tools --erc [--json] [--strict] <file.kicad_sch> [<out>]
  *     kicad_tools --netlist [--xml] <file.kicad_sch> [<out>]
+ *     kicad_tools --sim-inputs <file.kicad_sch> <out-dir>
  *     kicad_tools --bom <file.kicad_sch> [<out>]
  *     kicad_tools --plot [--pdf] <file.kicad_sch> [<out>]
  *

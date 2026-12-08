@@ -3,7 +3,7 @@
 # ONE node-WASM executable links BOTH dieted kifaces and carries every
 # sym_convert + pcb_convert subcommand:
 #   kicad_tools <in.lib> <out.kicad_sym>              (legacy convert)
-#   kicad_tools --lint | --erc | --netlist | --bom | --plot   (eeschema side)
+#   kicad_tools --lint | --erc | --netlist | --bom | --plot | --sim-inputs   (eeschema side)
 #   kicad_tools --drc                                          (pcbnew side)
 #
 # Added from the kicad fork's top-level CMakeLists.txt via
@@ -26,6 +26,7 @@ include_directories( BEFORE ${INC_BEFORE} )
 include_directories(
     ${CMAKE_SOURCE_DIR}/common
     ${CMAKE_SOURCE_DIR}/pcbnew
+    ${CMAKE_SOURCE_DIR}/eeschema
     ${INC_AFTER}
     )
 
@@ -38,6 +39,8 @@ add_executable( kicad_tools
     ${KICAD_WASM_LAYER}/cli/sym_convert_main.cpp
     ${KICAD_WASM_LAYER}/cli/pcb_convert_main.cpp
     ${KICAD_WASM_LAYER}/cli/pcb_update_headless.cpp
+    # --sim-inputs (ai-chat 0031): the editor's two simulation reads on a loaded schematic.
+    ${KICAD_WASM_LAYER}/cli/sim_inputs_headless.cpp
     ${KICAD_WASM_LAYER}/cli/kicad_tools_main.cpp
     )
 

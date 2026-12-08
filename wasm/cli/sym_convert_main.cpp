@@ -1114,6 +1114,16 @@ int runPlot( const char* aInPath, bool aPdf, const char* aOutPath )
 
 } // namespace
 
+#ifdef KICAD_TOOLS_COMBINED
+// --sim-inputs (ai-chat 0031) lives in sim_inputs_headless.cpp; it loads through the loader above.
+int runSimInputs( const char* aInPath, const char* aOutDir );
+
+std::unique_ptr<SCHEMATIC> pcbjamLoadSchematicHeadless( const char* aInPath )
+{
+    return loadSchematicHeadless( aInPath );
+}
+#endif
+
 
 // Under KICAD_TOOLS_COMBINED (the merged kicad_tools image) this TU compiles
 // as a library: the entry point keeps its name and kicad_tools_main.cpp
@@ -1226,6 +1236,30 @@ int symConvertMain( int argc, char** argv )
             return 4;
         }
     }
+
+#ifdef KICAD_TOOLS_COMBINED
+    // The simulation inputs (ai-chat 0031): sim_inputs_headless.cpp, in kicad_tools only.
+    if( argc >= 2 && std::strcmp( argv[1], "--sim-inputs" ) == 0 )
+    {
+        wxDisableAsserts();
+
+        if( argc < 4 )
+        {
+            std::fprintf( stderr, "usage: kicad_tools --sim-inputs <file.kicad_sch> <out-dir>\n" );
+            return 2;
+        }
+
+        try
+        {
+            return runSimInputs( argv[2], argv[3] );
+        }
+        catch( const std::exception& e )
+        {
+            std::fprintf( stderr, "%s: error: %s\n", argv[2], e.what() );
+            return 4;
+        }
+    }
+#endif
 
     if( argc >= 2 && std::strcmp( argv[1], "--lint" ) == 0 )
     {

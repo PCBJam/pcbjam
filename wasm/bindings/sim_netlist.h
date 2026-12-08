@@ -44,7 +44,10 @@
  * model line, and a statement that is exactly one of them gets that item's
  * reference. No KiCad file changes.
  *
- * Included by eeschema_embind.cpp only. A read: it changes nothing in the
+ * Two callers, one implementation (ai-chat 0031): eeschema_embind.cpp gives
+ * the open frame's schematic; the headless kicad_tools --sim-inputs
+ * (wasm/cli/sim_inputs_headless.cpp, with PCBJAM_SIM_HEADLESS defined) gives
+ * one it loaded from files. A read: it changes nothing in the
  * schematic. (Like every SPICE export of KiCad, it empties the IBIS model
  * cache folder first.)
  */
@@ -66,14 +69,20 @@
 #include <netlist_exporters/netlist_exporter_spice.h>
 #include <reporter.h>
 #include <richio.h>
-#include <sch_edit_frame.h>
 #include <schematic.h>
 #include <sim/sim_model.h>
 #include <sim/spice_generator.h>
 
-#include "collab_common.h"
+#ifndef PCBJAM_SIM_HEADLESS
+#include <sch_edit_frame.h>
+#endif
 
 namespace pcbjam_sim {
+
+#ifndef PCBJAM_SIM_TO_UTF8
+#define PCBJAM_SIM_TO_UTF8
+inline std::string toUtf8( const wxString& s ) { return std::string( s.utf8_str() ); }
+#endif
 
 // Keeps the statements apart: the exporter calls Print once per statement, and
 // every Print arrives here as one write.
@@ -97,7 +106,7 @@ public:
     void Add( const wxString& aText, const char* aSeverity )
     {
         hasError = hasError || std::string( aSeverity ) == "error";
-        list.push_back( { { "severity", aSeverity }, { "text", pcbjam_collab::toUtf8( aText ) } } );
+        list.push_back( { { "severity", aSeverity }, { "text", toUtf8( aText ) } } );
     }
 
     using REPORTER::Report;
@@ -152,10 +161,9 @@ private:
 };
 
 
-inline std::string netlist( SCH_EDIT_FRAME* aFrame )
+inline std::string netlist( SCHEMATIC& aSchematic )
 {
     using nlohmann::json;
-    using pcbjam_collab::toUtf8;
 
     // KiCad's own strings are not promised to be UTF-8; a bad byte is replaced, not thrown.
     const auto text = []( const json& aValue )
@@ -163,12 +171,9 @@ inline std::string netlist( SCH_EDIT_FRAME* aFrame )
         return aValue.dump( -1, ' ', false, json::error_handler_t::replace );
     };
 
-    if( !aFrame )
-        return "{\"error\":\"no schematic frame\"}";
-
     try
     {
-        NETLIST_EXPORTER_SPICE exporter( &aFrame->Schematic() );
+        NETLIST_EXPORTER_SPICE exporter( &aSchematic );
         STATEMENTS             statements;
         MESSAGES               messages;
         bool                   ok = false;
@@ -252,6 +257,16 @@ inline std::string netlist( SCH_EDIT_FRAME* aFrame )
         return text( { { "error", std::string( e.what() ) } } );
     }
 }
+
+#ifndef PCBJAM_SIM_HEADLESS
+inline std::string netlist( SCH_EDIT_FRAME* aFrame )
+{
+    if( !aFrame )
+        return "{\"error\":\"no schematic frame\"}";
+
+    return netlist( aFrame->Schematic() );
+}
+#endif
 
 } // namespace pcbjam_sim
 

@@ -27,7 +27,12 @@
  * from the base class opens its two protected functions to us, so no KiCad
  * file changes and none of KiCad's rules is copied here.
  *
- * Included by eeschema_embind.cpp only. A pure read. KiCad recalculates
+ * Two callers, one implementation (ai-chat 0031): eeschema_embind.cpp gives
+ * the open frame's schematic; the headless kicad_tools --sim-inputs
+ * (wasm/cli/sim_inputs_headless.cpp, which defines PCBJAM_SIM_HEADLESS so no
+ * frame or embind header is pulled in) gives one it loaded from files.
+ *
+ * A pure read. KiCad recalculates
  * connections before it writes a netlist; a read from the page cannot (a
  * recalculation may suspend). It relies on eeschema_embind.cpp keeping the
  * connection graph current after every change, a symbol's swapped pins
@@ -45,7 +50,6 @@
 
 #include <netlist_exporters/netlist_exporter_base.h>
 #include <netlist_exporters/netlist_exporter_spice.h>
-#include <sch_edit_frame.h>
 #include <sch_field.h>
 #include <sch_screen.h>
 #include <sch_sheet_path.h>
@@ -54,9 +58,16 @@
 #include <string_utils.h>
 #include <template_fieldnames.h>
 
-#include "collab_common.h"
+#ifndef PCBJAM_SIM_HEADLESS
+#include <sch_edit_frame.h>
+#endif
 
 namespace pcbjam_sim {
+
+#ifndef PCBJAM_SIM_TO_UTF8
+#define PCBJAM_SIM_TO_UTF8
+inline std::string toUtf8( const wxString& s ) { return std::string( s.utf8_str() ); }
+#endif
 
 // KiCad's netlist walk, with the two functions we call made public.
 class SYMBOL_WALK : public NETLIST_EXPORTER_BASE
@@ -83,15 +94,10 @@ inline wxString shownPinName( const PIN_INFO& aPin )
     return aPin.pinName;
 }
 
-inline std::string symbols( SCH_EDIT_FRAME* aFrame )
+inline std::string symbols( SCHEMATIC& sch )
 {
     using nlohmann::json;
-    using pcbjam_collab::toUtf8;
 
-    if( !aFrame )
-        return "{\"error\":\"no schematic frame\"}";
-
-    SCHEMATIC&     sch = aFrame->Schematic();
     const wxString variant = sch.GetCurrentVariant();
     SYMBOL_WALK    walk( &sch );
     json           list = json::array();
@@ -159,6 +165,16 @@ inline std::string symbols( SCH_EDIT_FRAME* aFrame )
 
     return json( { { "symbols", list } } ).dump();
 }
+
+#ifndef PCBJAM_SIM_HEADLESS
+inline std::string symbols( SCH_EDIT_FRAME* aFrame )
+{
+    if( !aFrame )
+        return "{\"error\":\"no schematic frame\"}";
+
+    return symbols( aFrame->Schematic() );
+}
+#endif
 
 } // namespace pcbjam_sim
 
