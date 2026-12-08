@@ -284,7 +284,7 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
               await authorizeOperation('library.apply');
               signal.throwIfAborted();
               const outcome = await applyPart(mod, { ...request, label: `${active.manifest.name}: ${request.label}` }, signal);
-              setNotice(`${active.manifest.name} changed the symbol in the symbol editor. Undo reverts it; it is not saved yet.`);
+              setNotice(`${active.manifest.name} changed the ${request.kind} in the ${request.kind} editor. Undo reverts it; it is not saved yet.`);
               return outcome;
             },
           },
@@ -479,7 +479,7 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
       <div className="max-h-[55%] shrink-0 overflow-y-auto border-b border-black/10 px-3 py-2 text-xs dark:border-white/10">
         {/* A project's symbol editor has no file: its activation's document is a marker, not a name to show. */}
         {Object.values(LIBRARY_EDITOR_DOCUMENTS).includes(fileName)
-          ? <p className="truncate text-neutral-500 dark:text-white/60">Symbol editor</p>
+          ? <p className="truncate text-neutral-500 dark:text-white/60">{fileName === LIBRARY_EDITOR_DOCUMENTS['editor:footprint_editor'] ? 'Footprint editor' : 'Symbol editor'}</p>
           : <Tip content={fileName}>
               <p className="truncate text-neutral-500 dark:text-white/60">{fileName} · {selection.uuids.length} selected</p>
             </Tip>}

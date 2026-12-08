@@ -681,9 +681,9 @@ export function WasmTool({
   // the server then lists tutorials only, and the Session menu shows the
   // Tutorials section without the Plugins one.
   const tutorialsOnly = !pluginsOn && tutorialsOn && !localPluginLab;
-  // A project's own symbol editor (ai-chat 0034): plugins that name the surface run there too. It
+  // A project's own symbol or footprint editor (ai-chat 0034): plugins that name the surface run there too. It
   // has no project file and no shared document; the library page's editor has no project at all.
-  const projectSymbolEditor = tool === "symbol_editor" && !libScoped && projectId !== "local";
+  const projectSymbolEditor = (tool === "symbol_editor" || tool === "footprint_editor") && !libScoped && projectId !== "local";
   const pluginPocEnabled = (pluginsOn || tutorialsOn || localPluginLab) && (tool === "pcbnew" || tool === "eeschema" || projectSymbolEditor);
   /** The plugin sidebar reads a shared document; a library editor has none, so it gets an empty one. */
   const [libraryPanelDoc] = React.useState(() => new Y.Doc());
@@ -3072,7 +3072,7 @@ export function WasmTool({
 
       {ready && pluginPocEnabled && (
         <React.Suspense fallback={null}>
-          <PluginSidebar project={{id:projectId,scope:scopeId,name:slug}} projectFiles={files} doc={projectSymbolEditor ? libraryPanelDoc : panelDoc} tool={tool} readOnly={!!readOnly} fileName={projectSymbolEditor ? LIBRARY_EDITOR_DOCUMENTS["editor:symbol_editor"]! : (targetPath ?? "Current document")}
+          <PluginSidebar project={{id:projectId,scope:scopeId,name:slug}} projectFiles={files} doc={projectSymbolEditor ? libraryPanelDoc : panelDoc} tool={tool} readOnly={!!readOnly} fileName={projectSymbolEditor ? LIBRARY_EDITOR_DOCUMENTS[`editor:${tool}`]! : (targetPath ?? "Current document")}
             view={pluginView} onViewChange={setPluginView} catalog={pluginCatalog} />
         </React.Suspense>
       )}

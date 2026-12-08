@@ -129,8 +129,8 @@ export interface PackageHost {
       sheet?: { symbols(): unknown[]; connectivity(): unknown[]; references?(): unknown[] };
       /** The part open in the symbol editor: read as shown, replaced as one undo step (never saved). */
       part?: {
-        read(kind: 'symbol'): unknown;
-        apply(request: { kind: 'symbol'; label: string; body: string; rev: string }, signal: AbortSignal): Promise<unknown>;
+        read(kind: 'symbol' | 'footprint'): unknown;
+        apply(request: { kind: 'symbol' | 'footprint'; label: string; body: string; rev: string }, signal: AbortSignal): Promise<unknown>;
       };
     }
   ): Promise<{ dispose(): void; updateContext?(next: { documents?: unknown }): Promise<void>; emit?(name: string, data: unknown): void }>;

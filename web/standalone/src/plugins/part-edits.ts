@@ -6,18 +6,23 @@
  * nothing. The engine refuses an apply made from an older read (`rev`), a body it cannot parse,
  * another symbol's name, and a derived symbol. The receipt is polled like a plugin edit's.
  */
+export type PartKind = 'symbol' | 'footprint';
 export interface PartModule {
   kicadSymbolPartRead(): string;
   kicadSymbolPartApply(json: string): string;
+  /** The footprint editor's side: absent on an engine built before it. */
+  kicadFootprintPartRead?(): string;
+  kicadFootprintPartApply?(json: string): string;
   kicadPluginEditStatus(operation: number): string;
   kicadCancelPluginEdit?(operation: number): boolean;
 }
-export interface PartApplyRequest { kind: 'symbol'; label: string; body: string; rev: string }
+export interface PartApplyRequest { kind: PartKind; label: string; body: string; rev: string }
 
 const MESSAGES: Record<string, string> = {
-  NO_EDITOR: 'No symbol is open in the symbol editor',
-  STALE: 'The symbol changed in the editor since it was read; read it again',
-  INVALID: 'KiCad cannot read the changed symbol, or it has another name',
+  NO_EDITOR: 'Nothing is open in that editor',
+  STALE: 'The part changed in the editor since it was read; read it again',
+  INVALID: 'KiCad cannot read the changed part, or it has another name',
+  TOOL_ACTIVE: 'The editor is busy: finish the current tool first',
   DERIVED: 'A derived symbol cannot be changed this way yet',
   READ_ONLY: 'This editor is read-only',
   BUSY: 'The editor is opening a file',
@@ -32,10 +37,11 @@ export function partModule(): PartModule | null {
   return typeof mod?.kicadSymbolPartRead === 'function' && typeof mod.kicadSymbolPartApply === 'function' && typeof mod.kicadPluginEditStatus === 'function' ? (mod as PartModule) : null;
 }
 
-/** The symbol on screen (`{open: false}` when the symbol editor shows none, or is not open). */
-export function readPart(mod: PartModule, kind: 'symbol'): Record<string, unknown> {
-  if (kind !== 'symbol') throw partError('NO_EDITOR');
-  const answer = JSON.parse(mod.kicadSymbolPartRead()) as { ok?: boolean; code?: string } & Record<string, unknown>;
+/** The part on screen (`{open: false}` when its editor shows none, or is not open). */
+export function readPart(mod: PartModule, kind: PartKind): Record<string, unknown> {
+  const reader = kind === 'footprint' ? mod.kicadFootprintPartRead : mod.kicadSymbolPartRead;
+  if (!reader) return { open: false };
+  const answer = JSON.parse(reader.call(mod)) as { ok?: boolean; code?: string } & Record<string, unknown>;
   if (!answer.ok) {
     if (answer.code === 'NO_EDITOR') return { open: false };
     throw partError(answer.code ?? 'FAILED');
@@ -47,8 +53,9 @@ export function readPart(mod: PartModule, kind: 'symbol'): Record<string, unknow
 /** Applies the changed body and resolves once the undo step is made. */
 export async function applyPart(mod: PartModule, request: PartApplyRequest, signal: AbortSignal): Promise<{ status: 'applied'; rev: string }> {
   signal.throwIfAborted();
-  if (request.kind !== 'symbol') throw partError('NO_EDITOR');
-  const started = JSON.parse(mod.kicadSymbolPartApply(JSON.stringify({ body: request.body, label: request.label, rev: request.rev })));
+  const apply = request.kind === 'footprint' ? mod.kicadFootprintPartApply : mod.kicadSymbolPartApply;
+  if (!apply) throw partError('NO_EDITOR');
+  const started = JSON.parse(apply.call(mod, JSON.stringify({ body: request.body, label: request.label, rev: request.rev })));
   if (!started.ok || !Number.isSafeInteger(started.operation) || started.operation <= 0) throw partError(started.code ?? 'INVALID');
   const id: number = started.operation;
   return new Promise((resolve, reject) => {
