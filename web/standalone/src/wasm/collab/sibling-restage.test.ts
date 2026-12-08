@@ -272,6 +272,15 @@ describe("startSiblingRestage", () => {
       expect(connectKicadDoc).toHaveBeenCalledTimes(1);
     });
 
+    it("watches a sheet made after the tab loaded, and no path that leaves the project", async () => {
+      const presence = fakePresence();
+      await start(["main.kicad_sch"], presence);
+      presence.announce(["new-sub.kicad_sch", "../other/x.kicad_sch", "/abs.kicad_sch", "notes.txt"]);
+      await vi.runAllTimersAsync();
+      expect(sessions.map((s) => s.room)).toEqual(["S:P:new-sub.kicad_sch"]);
+      expect(restageFile.mock.calls.map((c) => c[2])).toEqual(["new-sub.kicad_sch"]);
+    });
+
     it("lingers after the peer leaves, flushes the pending restage, closes", async () => {
       const presence = fakePresence(["main.kicad_sch"]);
       await start(["main.kicad_sch"], presence);

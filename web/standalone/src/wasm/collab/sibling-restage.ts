@@ -111,6 +111,18 @@ export async function startSiblingRestage(opts: {
     .map((f) => f.path)
     .filter((p) => extensions.some((ext) => p.endsWith(ext)) && p.startsWith(dir));
   const sheetSet = new Set(sheetPaths);
+  // A sheet made after this tab loaded (a peer's or an agent's new subsheet)
+  // is not in the boot listing, but a peer announcing it is just as much a
+  // sheet of this project: without it "Update PCB" read the new sheet as the
+  // empty file it was created as, and dropped the parts moved into it. Same
+  // kind, same directory tree, and a plain relative path (the announced path
+  // is a peer's word and becomes a MEMFS path).
+  const mirrored = (p: string): boolean =>
+    sheetSet.has(p) ||
+    (extensions.some((ext) => p.endsWith(ext)) &&
+      p.startsWith(dir) &&
+      !p.startsWith("/") &&
+      !p.split("/").includes(".."));
 
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   let destroyed = false;
@@ -316,7 +328,7 @@ export async function startSiblingRestage(opts: {
     const open = new Set<string>();
     for (const p of presence.peers()) {
       const sp = p.state.sheetPath;
-      if (sp && sheetSet.has(sp)) open.add(sp);
+      if (sp && mirrored(sp)) open.add(sp);
     }
     for (const sheetPath of open) {
       const w = watches.get(sheetPath);
