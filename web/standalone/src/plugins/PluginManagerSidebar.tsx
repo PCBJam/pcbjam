@@ -23,7 +23,7 @@ import { mountRemoteProvider, type PartRequest, type RemoteProviderHandle } from
 import { savePartAndPlace } from '@/libs/save-part';
 import { providerPermissions } from '@pcbjam/plugin-platform/remote-provider-contract.mjs';
 import { isHostedUi } from '@pcbjam/plugin-platform/hosted-ui-contract.mjs';
-import { approvalOrder } from '@pcbjam/shared';
+import { approvalOrder, LIBRARY_EDITOR_DOCUMENTS } from '@pcbjam/shared';
 import { updatePcb } from './update-pcb';
 import { liveAccess } from '@/wasm/live-access';
 import { useThemeValue } from '@/lib/theme';
@@ -477,9 +477,12 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
       {/* While Pro comes from the free trial: the days left, above the chat. */}
       {active?.manifest.id === AI_CHAT_PLUGIN && <AiTrialStrip />}
       <div className="max-h-[55%] shrink-0 overflow-y-auto border-b border-black/10 px-3 py-2 text-xs dark:border-white/10">
-        <Tip content={fileName}>
-          <p className="truncate text-neutral-500 dark:text-white/60">{fileName} · {selection.uuids.length} selected</p>
-        </Tip>
+        {/* A project's symbol editor has no file: its activation's document is a marker, not a name to show. */}
+        {Object.values(LIBRARY_EDITOR_DOCUMENTS).includes(fileName)
+          ? <p className="truncate text-neutral-500 dark:text-white/60">Symbol editor</p>
+          : <Tip content={fileName}>
+              <p className="truncate text-neutral-500 dark:text-white/60">{fileName} · {selection.uuids.length} selected</p>
+            </Tip>}
       {prompt?.kind === 'file' && <section aria-label="Plugin file request" className="mt-3 rounded border border-sky-500/40 p-3">
         <p className="mb-2">{active?.manifest.name} wants a file you choose.</p>
         <input type="file" aria-label="Choose file for plugin" accept={prompt.extensions.join(',')} className="max-w-full text-xs" onChange={event => { const file = event.target.files?.[0]; if (file) prompt.finish(file); }} />
