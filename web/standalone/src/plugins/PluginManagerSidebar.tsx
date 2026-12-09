@@ -55,7 +55,7 @@ type Prompt = {kind:'external';url:string;site:string;finish(value:{status:'open
   // A QuickJS plugin's own part (parts.save): the user confirms the write into the plugin's team library.
   | { kind: 'pluginPart'; part: PluginPartSummary; finish(accept: boolean): void }
   // A large plugin edit (plugins 0023): the user confirms it before the native commit.
-  | { kind: 'edit'; label: string; upserts: number; removes: number; finish(accept: boolean): void }
+  | { kind: 'edit'; label: string; upserts: number; removes: number; ask?: string; finish(accept: boolean): void }
   // Update PCB from Schematic (plugins 0025 §5.4): the changes that remove or rewire, in the editor's own dialog.
   | { kind: 'updatePcb'; changes: string[]; finish(accept: boolean): void }
   // Another file of the project, opened in the editor (plugins 0025 §5.4).
@@ -258,17 +258,19 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
           editItems: async ({ method, ...edit }, signal) => {
             const { tool, readOnly } = liveRef.current;
             if (readOnly) throw editError('READ_ONLY');
-            validateEdit(edit, tool);
+            // A large edit, or one the plugin itself says the user should see first (`ask`: its reason).
+            const { ask, ...items } = edit;
+            validateEdit(items, tool);
             const mod = editModule();
             if (!mod) throw editError('NO_EDITOR', '. Reload PCBJam.');
-            if (editSize(edit) > EDIT_LIMITS.confirmAbove
-                && !await requestUser<boolean>(signal, finish => ({ kind: 'edit', label: edit.label, upserts: edit.upsert.length, removes: edit.remove.length, finish })))
+            if ((editSize(items) > EDIT_LIMITS.confirmAbove || ask)
+                && !await requestUser<boolean>(signal, finish => ({ kind: 'edit', label: edit.label, upserts: edit.upsert.length, removes: edit.remove.length, ...(ask ? { ask } : {}), finish })))
               return { status: 'cancelled' };
             await authorizeOperation(method);
             signal.throwIfAborted();
             // Teammates see "via <plugin>" next to this person while it edits (plugins 0023).
             const done = showPluginActivity(active.manifest.name);
-            const outcome = await applyEdit(mod, { ...edit, label: `${active.manifest.name}: ${edit.label}` }, signal).finally(done);
+            const outcome = await applyEdit(mod, { ...items, label: `${active.manifest.name}: ${edit.label}` }, signal).finally(done);
             setNotice(`${active.manifest.name} changed this ${tool === 'pcbnew' ? 'board' : 'sheet'}. Undo reverts it.`);
             return outcome;
           },
@@ -533,6 +535,7 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
       </section>}
       {prompt?.kind === 'edit' && <section aria-label="Confirm plugin edit" className="mt-3 rounded border border-sky-500/40 p-3">
         <p>{active?.manifest.name} wants to apply <strong>{prompt.label}</strong>: {prompt.upserts} items added or changed, {prompt.removes} deleted in this {tool === 'pcbnew' ? 'board' : 'sheet'}.</p>
+        {prompt.ask && <p className="my-2 rounded border border-amber-500/40 px-2 py-1" data-testid="plugin-edit-ask">{prompt.ask}</p>}
         <p className="my-2 text-neutral-500 dark:text-white/60">Undo reverts the whole edit in one step.</p>
         <Button variant="outline" size="xs" onClick={() => prompt.finish(true)}>Apply edit</Button>{' '}<Button variant="outline" size="xs" onClick={() => prompt.finish(false)}>Cancel</Button>
       </section>}

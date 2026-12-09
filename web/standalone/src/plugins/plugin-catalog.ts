@@ -97,7 +97,7 @@ export interface PackageHost {
       onAuthorizationReady?(check: (method: string) => Promise<void>): void;
       localChecks?: boolean;
       network?: boolean;
-      editItems?(proposal: { method: 'board.edit' | 'schematic.edit'; label: string; upsert: { sexpr: string }[]; remove: string[]; libSymbols?: string[] }, signal: AbortSignal): Promise<{ status: 'applied'; added: string[]; changed: string[]; removed: string[] } | { status: 'cancelled' }>;
+      editItems?(proposal: { method: 'board.edit' | 'schematic.edit'; label: string; upsert: { sexpr: string }[]; remove: string[]; libSymbols?: string[]; ask?: string }, signal: AbortSignal): Promise<{ status: 'applied'; added: string[]; changed: string[]; removed: string[] } | { status: 'cancelled' }>;
       // plugins 0025 §5.4: Update PCB (approved in the editor), a clicked point, another file.
       updatePcb?(request: { dryRun: boolean; deleteUnused: boolean; relinkByReference?: boolean }, signal: AbortSignal): Promise<unknown>;
       pickPoint?(prompt: string, signal: AbortSignal): Promise<{ x: number; y: number } | null>;
