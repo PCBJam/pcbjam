@@ -283,6 +283,7 @@ export function WasmTool({
   assetBaseUrl,
   libsSource,
   libScoped = false,
+  libTarget,
   sourceDescriptor,
   readOnly = false,
   forkOffer = false,
@@ -311,6 +312,8 @@ export function WasmTool({
   /** A library editor opened on one library (`/:scope/libs/:lib`): shows the
    *  library files panel (libs 0020). */
   libScoped?: boolean;
+  /** The library of a `libScoped` editor, as its page's address names it: plugins activate on it (no project). */
+  libTarget?: { id: string; scope: string };
   /**
    * The composed boot payload (load-path-rework 0001 §6), when the page's ONE
    * boot round-trip answered: seeds identity, the lib listing + stack
@@ -685,7 +688,12 @@ export function WasmTool({
   // A project's own symbol or footprint editor (ai-chat 0034): plugins that name the surface run there too. It
   // has no project file and no shared document; the library page's editor has no project at all.
   const projectSymbolEditor = (tool === "symbol_editor" || tool === "footprint_editor") && !libScoped && projectId !== "local";
-  const pluginPocEnabled = (pluginsOn || tutorialsOn || localPluginLab) && (tool === "pcbnew" || tool === "eeschema" || projectSymbolEditor);
+  // A library opened in its own editor from its page: plugins run on the library itself, no project. Only a
+  // library the backend holds (its id), never a CDN one.
+  const libraryEditor = (tool === "symbol_editor" || tool === "footprint_editor") && !!libScoped && !!libTarget?.scope && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(libTarget.id);
+  const partEditor = projectSymbolEditor || libraryEditor;
+  const pluginPocEnabled = (pluginsOn || tutorialsOn || localPluginLab) && (tool === "pcbnew" || tool === "eeschema" || partEditor);
+  const pluginLibrary = React.useMemo(() => (libTarget ? { id: libTarget.id, scope: libTarget.scope, name: libTarget.id, library: { id: libTarget.id } } : null), [libTarget?.id, libTarget?.scope]);
   /** The plugin sidebar reads a shared document; a library editor has none, so it gets an empty one. */
   const [libraryPanelDoc] = React.useState(() => new Y.Doc());
   const [pluginView, setPluginView] = React.useState<PluginView>(null);
@@ -3076,7 +3084,7 @@ export function WasmTool({
 
       {ready && pluginPocEnabled && (
         <React.Suspense fallback={null}>
-          <PluginSidebar project={{id:projectId,scope:scopeId,name:slug}} projectFiles={files} doc={projectSymbolEditor ? libraryPanelDoc : panelDoc} tool={tool} readOnly={!!readOnly} fileName={projectSymbolEditor ? LIBRARY_EDITOR_DOCUMENTS[`editor:${tool}`]! : (targetPath ?? "Current document")}
+          <PluginSidebar project={libraryEditor ? pluginLibrary! : {id:projectId,scope:scopeId,name:slug}} projectFiles={files} doc={partEditor ? libraryPanelDoc : panelDoc} tool={tool} readOnly={!!readOnly} fileName={partEditor ? LIBRARY_EDITOR_DOCUMENTS[`editor:${tool}`]! : (targetPath ?? "Current document")}
             view={pluginView} onViewChange={setPluginView} catalog={pluginCatalog} />
         </React.Suspense>
       )}

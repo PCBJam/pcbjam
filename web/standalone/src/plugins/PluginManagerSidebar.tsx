@@ -78,7 +78,7 @@ const PROVIDER_PANEL_SIZE = { width: 520, height: 680 };
 
 /** Trusted install/permission/file/placement controls stay outside publisher UI. */
 export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectFiles, view, onViewChange, catalog }: {
-  project?: {id:string;scope:string;name:string};projectFiles?:readonly {path:string}[];
+  project?: {id:string;scope:string;name:string;library?:{id:string}};projectFiles?:readonly {path:string}[];
   doc: Y.Doc | null; tool: string; readOnly: boolean; fileName: string;
   view: PluginView; onViewChange(view: PluginView): void; catalog: PluginCatalog;
 }) {

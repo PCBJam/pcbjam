@@ -32,6 +32,7 @@ export function LibToolPage() {
         files={[]}
         libsSource={libsSource}
         libScoped
+        libTarget={{ id: libId, scope: params.scope ?? "" }}
         fetchBytes={async (relPath) => {
           throw new Error(`no project file to fetch: ${relPath}`);
         }}

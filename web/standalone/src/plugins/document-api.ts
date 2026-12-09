@@ -54,6 +54,8 @@ export function createDocumentAPI(options: {
         id: string;
         scope: string;
         name: string;
+        /** A library opened in its own editor: there is no project, `id` is the library's. */
+        library?: { id: string };
     };
     fileName: string;
     /** The project listing as it is now: it refreshes under a running plugin. */
