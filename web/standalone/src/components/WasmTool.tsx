@@ -203,6 +203,7 @@ import { settleDockRoom, stopDockRoom, type DockRoomModule } from "@/overlay/doc
 import { setTourDoc } from "@/overlay/tours/checkpoints";
 import { savePartAndPlace } from "@/libs/save-part";
 import { installPartCopyBridge } from "@/libs/part-copy";
+import { openPart, partFromSearch } from "@/libs/open-part";
 import { PartCopyDestinationDialog } from "@/components/wasm-tool/PartCopyDestinationDialog";
 import { PartCopySaveDialog } from "@/components/wasm-tool/PartCopySaveDialog";
 import { startStallWatch } from "@/wasm/stall-watch";
@@ -2333,6 +2334,9 @@ export function WasmTool({
         });
         setStatus("");
         setReady(true);
+        // `?part=LIBRARY:NAME` on a part editor: that part is loaded (a link to a part opens it).
+        const linked = partFromSearch(tool, win.location.search);
+        if (linked) void openPart(linked, { module: () => win.Module as never, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), log: append, stopped: () => disposedRef.current });
       } catch (err) {
         append(`[fatal] ${String(err)}`);
         append(dumpTrace());
