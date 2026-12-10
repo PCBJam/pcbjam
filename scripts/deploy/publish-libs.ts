@@ -117,22 +117,26 @@ function parseArgs(argv: string[]): Args {
   return a;
 }
 
+/** Whether the checkout in `dir` is at the TAG `ref` (a branch of that name
+ *  does not count: a snapshot is named after a release tag). */
+function atTag(dir: string, ref: string): boolean {
+  const rev = (r: string) =>
+    execFileSync("git", ["-C", dir, "rev-parse", "--verify", "--quiet", r], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  try {
+    return rev("HEAD") === rev(`refs/tags/${ref}^{commit}`);
+  } catch {
+    return false; // no such tag there
+  }
+}
+
 /** Shallow full clone of a lib repo at a tag (idempotent: reuse one that is
  *  there, when it is at that tag: a snapshot is named after it). */
 function cloneFull(url: string, dest: string, ref: string): void {
   if (existsSync(dest)) {
-    const rev = (r: string) =>
-      execFileSync("git", ["-C", dest, "rev-parse", "--verify", "--quiet", r], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    let atRef = false;
-    try {
-      atRef = rev("HEAD") === rev(`refs/tags/${ref}^{commit}`);
-    } catch {
-      /* no such tag there */
-    }
-    if (!atRef)
+    if (!atTag(dest, ref))
       throw new Error(`clone: ${dest} is present but not at ${ref}: remove it, or pass another --clone dir`);
     console.log(`clone: ${dest} present at ${ref} — reusing`);
     return;
@@ -142,6 +146,8 @@ function cloneFull(url: string, dest: string, ref: string): void {
   execFileSync("git", ["clone", "--depth", "1", "--branch", ref, url, dest], {
     stdio: "inherit",
   });
+  // `--branch` also takes a branch name; only the tag itself is a snapshot.
+  if (!atTag(dest, ref)) throw new Error(`clone: ${url} has no tag ${ref} (a branch is not a release)`);
 }
 
 /** A bundle as stored. LGWIN 24 is the largest window a browser decodes; the
@@ -187,7 +193,7 @@ async function main(): Promise<void> {
   const haveIndex = published && (!legacyIds || !!store.getJSON(indexKey));
   const haveSizes = published && (!legacyIds || !!store.getJSON(sizesKey));
   if (published && haveIndex && haveSizes) {
-    console.log(`publish-libs: ${topKey} already published — skipping (use --force)`);
+    console.log(`publish-libs: ${topKey} already published — skipping (a published tag is never rewritten: publish a new tag)`);
     return;
   }
   if (a.force && store.kind !== "local") {

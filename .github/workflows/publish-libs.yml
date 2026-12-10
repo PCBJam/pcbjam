@@ -8,7 +8,11 @@ name: publish-libs
 # feature; wasm/libs/cdn-source.ts (client) + scripts/deploy/publish-libs.ts.
 #
 # Keyed by the KiCad library tag and idempotent: if the snapshot already exists
-# the script SKIPS the whole run, so re-running for the same tag is a near no-op.
+# the script SKIPS the whole run, so re-running for the same tag is a near no-op
+# that writes nothing. A published tag is never rewritten (there is no force
+# input): changed bytes go into a new tag folder, and going back means pointing
+# the demo at the previous one. A run that died before the end left no
+# manifest.json (it is written last), so running it again simply finishes it.
 # Run this ONLY when the library tag changes; deploy-demo.yml just pins the demo
 # build at the chosen tag (build-demo --lib-tag).
 on:
@@ -18,31 +22,27 @@ on:
         description: "KiCad library tag to publish (kicad-symbols/footprints), e.g. 10.0.5"
         required: true
         default: "10.0.5"
-      force:
-        description: "Re-publish even if the snapshot already exists (true/false)"
-        default: "false"
 
 concurrency:
   group: publish-libs
   cancel-in-progress: false
 
-env:
-  BUCKET: pcbjam-cdn
-  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-  # publish-libs.ts shells wrangler (R2) via cdn-store; fetch it on demand.
-  WRANGLER_CMD: npx --yes wrangler@4
+# The job writes nothing to GitHub.
+permissions:
+  contents: read
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # Only the MIT pcbjam-shared submodule is needed (publish-libs imports the
-      # self-contained sync-wire codecs from it); kicad/wxwidgets are not.
+      # The web workspace needs its two MIT submodules (pcbjam-shared, whose package
+      # the extract parsers import, and pcbjam-shared-ui, a workspace member);
+      # kicad/wxwidgets are not needed.
       - uses: actions/checkout@v4
         with:
           submodules: false
+          persist-credentials: false
       - name: Init pcbjam-shared submodule
         # Not `git submodule update`: GitHub throttles that clone from the shared runner
         # egress as UNAUTHENTICATED ("GitHub is temporarily limiting some unauthenticated
@@ -71,12 +71,15 @@ jobs:
             "https://api.github.com/repos/PCBJam/pcbjam-shared-ui/tarball/${sha}" \
             | tar xz --strip-components=1 -C web/pcbjam-shared-ui
           test -f web/pcbjam-shared-ui/package.json
-      - uses: pnpm/action-setup@v4
+      # Third-party action pinned to a commit: a moved tag must not run next to
+      # the job's credentials.
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 10.33.0
+      # Node 22: wrangler 4 needs >= 22.12 (on Node 20 npx silently picks an older 4.x).
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       # The extract parsers import @pcbjam/shared (countUniquePads, since d926f3f7),
@@ -86,11 +89,25 @@ jobs:
         run: pnpm --dir web install --frozen-lockfile
 
       # Clone the full libs at <lib_tag>, extract every lib, build the static
-      # origins, upload to R2.
+      # origins, upload to R2. The Cloudflare credentials exist in this step only
+      # (not in the install above). The tag reaches the shell as a variable, never
+      # pasted into the script, and must look like a KiCad release (10.0.5).
+      # tsx is the workspace's locked one; wrangler is pinned and fetched here.
       - name: Publish libs to CDN
-        run: >
-          npx --yes tsx scripts/deploy/publish-libs.ts
-          --lib-tag "${{ github.event.inputs.lib_tag }}"
-          --clone "$RUNNER_TEMP/kicad-libs"
-          --driver r2 --bucket "$BUCKET" --remote
-          ${{ github.event.inputs.force == 'true' && '--force' || '' }}
+        env:
+          LIB_TAG: ${{ github.event.inputs.lib_tag }}
+          BUCKET: pcbjam-cdn
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_CMD: npx --yes wrangler@4.172.1
+        run: |
+          if ! [[ "$LIB_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::lib_tag must look like 10.0.5"
+            exit 1
+          fi
+          node --version
+          $WRANGLER_CMD --version
+          web/backend/node_modules/.bin/tsx scripts/deploy/publish-libs.ts \
+            --lib-tag "$LIB_TAG" \
+            --clone "$RUNNER_TEMP/kicad-libs" \
+            --driver r2 --bucket "$BUCKET" --remote
