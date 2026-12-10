@@ -60,13 +60,33 @@ jobs:
             "https://api.github.com/repos/PCBJam/pcbjam-shared/tarball/${sha}" \
             | tar xz --strip-components=1 -C web/pcbjam-shared
           test -f web/pcbjam-shared/package.json
+      - name: Init pcbjam-shared-ui submodule
+        # A member of the web workspace installed below. Fetched like pcbjam-shared above.
+        env:
+          GH_TOKEN: ${{ secrets.SUBMODULE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          sha=$(git rev-parse HEAD:web/pcbjam-shared-ui)
+          mkdir -p web/pcbjam-shared-ui
+          curl -fsSL --retry 5 --retry-all-errors -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/PCBJam/pcbjam-shared-ui/tarball/${sha}" \
+            | tar xz --strip-components=1 -C web/pcbjam-shared-ui
+          test -f web/pcbjam-shared-ui/package.json
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      # The extract parsers import @pcbjam/shared (countUniquePads, since d926f3f7),
+      # which pulls its own dependencies: without the install the run stops at once
+      # with "Cannot find module '@pcbjam/shared'".
+      - name: Install web workspace
+        run: pnpm --dir web install --frozen-lockfile
 
       # Clone the full libs at <lib_tag>, extract every lib, build the static
-      # origins, upload to R2. The import chain (extract-libs parsers +
-      # sync-wire) is dependency-free, so no workspace install is needed.
+      # origins, upload to R2.
       - name: Publish libs to CDN
         run: >
           npx --yes tsx scripts/deploy/publish-libs.ts
