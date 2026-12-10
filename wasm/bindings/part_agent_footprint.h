@@ -34,8 +34,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <board.h>
 #include <board_commit.h>
+#include <drc/drc_item.h>
+#include <tool/actions.h>
 #include <footprint.h>
 #include <footprint_edit_frame.h>
 #include <footprint_library_adapter.h>
@@ -405,6 +408,229 @@ inline std::string footprintOpen( std::string aLib, std::string aName )
                             result = json{ { "status", "applied" }, { "added", 0 }, { "changed", 0 },
                                            { "removed", 0 } };
                         }
+                    }
+                }
+                catch( ... )
+                {
+                    result = pcbjam_plugin_edit::error( "FAILED" );
+                }
+
+                pcbjam_plugin_edit::finish( operation, result );
+            } );
+
+    return json{ { "ok", true }, { "operation", operation } }.dump();
+}
+
+/**
+ * KiCad's own check of the footprint on screen (Inspect > Footprint Checker), without its
+ * dialog: the same calls, in the same order (dialog_footprint_checker.cpp). A read.
+ * Each row: the error's name, KiCad's detail text when it gives one, and the pads it is about.
+ */
+inline std::string footprintCheck()
+{
+    using namespace pcbjam_part_copy;
+    using nlohmann::json;
+
+    FOOTPRINT_EDIT_FRAME* fr = footprintEditor();
+
+    if( !fr )
+        return refusal( "NO_EDITOR" ).dump();
+
+    FOOTPRINT* fp = shownFootprint( fr );
+
+    if( !fp )
+        return json{ { "ok", true }, { "open", false } }.dump();
+
+    json rows = json::array();
+
+    auto row = [&]( int aCode, const wxString& aDetail, std::initializer_list<const BOARD_ITEM*> aItems )
+    {
+        json r = { { "error", std::string() } };
+
+        if( std::shared_ptr<DRC_ITEM> item = DRC_ITEM::Create( aCode ) )
+            r["error"] = utf8( item->GetErrorText( false ) );
+
+        if( !aDetail.IsEmpty() )
+            r["detail"] = utf8( aDetail );
+
+        json pads = json::array();
+
+        for( const BOARD_ITEM* item : aItems )
+        {
+            if( item && item->Type() == PCB_PAD_T )
+                pads.push_back( utf8( static_cast<const PAD*>( item )->GetNumber() ) );
+        }
+
+        if( !pads.empty() )
+            r["pads"] = pads;
+
+        rows.push_back( r );
+    };
+
+    try
+    {
+        if( !fp->AllowMissingCourtyard() && fp->GetCourtyard( F_CrtYd ).OutlineCount() == 0
+                && fp->GetCourtyard( B_CrtYd ).OutlineCount() == 0 )
+        {
+            row( DRCE_MISSING_COURTYARD, wxEmptyString, {} );
+        }
+
+        fp->CheckFootprintAttributes(
+                [&]( const wxString& aMsg )
+                {
+                    row( DRCE_FOOTPRINT_TYPE_MISMATCH, aMsg, {} );
+                } );
+
+        fp->CheckPads( fr,
+                [&]( const PAD* aPad, int aErrorCode, const wxString& aMsg )
+                {
+                    row( aErrorCode, aMsg, { aPad } );
+                } );
+
+        fp->CheckShortingPads(
+                [&]( const PAD* aPadA, const PAD* aPadB, int aErrorCode, const VECTOR2I& )
+                {
+                    row( aErrorCode, wxEmptyString, { aPadA, aPadB } );
+                } );
+
+        if( fp->IsNetTie() )
+        {
+            fp->CheckNetTiePadGroups(
+                    [&]( const wxString& aMsg )
+                    {
+                        row( DRCE_FOOTPRINT, aMsg, {} );
+                    } );
+
+            fp->CheckNetTies(
+                    [&]( const BOARD_ITEM* aItemA, const BOARD_ITEM* aItemB, const BOARD_ITEM* aItemC,
+                         const VECTOR2I& )
+                    {
+                        row( DRCE_SHORTING_ITEMS, wxEmptyString, { aItemA, aItemB, aItemC } );
+                    } );
+        }
+
+        fp->CheckClippedSilk(
+                [&]( BOARD_ITEM* aItemA, BOARD_ITEM* aItemB, const VECTOR2I& )
+                {
+                    row( DRCE_SILK_MASK_CLEARANCE, wxEmptyString, { aItemA, aItemB } );
+                } );
+    }
+    catch( ... )
+    {
+        return refusal( "FAILED" ).dump();
+    }
+
+    const LIB_ID id = fp->GetFPID();
+
+    return json{ { "ok", true },
+                 { "open", true },
+                 { "kind", "footprint" },
+                 { "lib", utf8( id.GetLibNickname().wx_str() ) },
+                 { "name", utf8( id.GetLibItemName().wx_str() ) },
+                 { "rev", revOf( textOf( fp ) ) },
+                 { "messages", rows } }
+            .dump();
+}
+
+/**
+ * Select pads (by number) and items (by uuid, as the read's body carries them) and zoom to
+ * them: for pointing at what a message is about. Changes nothing of the footprint.
+ * {pads: ["1", "7"], uuids: ["…"]}. Polled like the apply.
+ */
+inline std::string footprintShow( std::string aJson )
+{
+    using namespace pcbjam_part_copy;
+    using nlohmann::json;
+
+    const json req = json::parse( aJson, nullptr, /*allow_exceptions*/ false );
+
+    if( req.is_discarded() || !req.is_object() )
+        return refusal( "INVALID" ).dump();
+
+    std::vector<wxString> pads;
+    std::vector<std::string> uuids;
+
+    for( const char* key : { "pads", "uuids" } )
+    {
+        const json list = req.value( key, json::array() );
+
+        if( !list.is_array() || list.size() > 400 )
+            return refusal( "INVALID" ).dump();
+
+        for( const json& v : list )
+        {
+            if( !v.is_string() || v.get<std::string>().size() > 64 )
+                return refusal( "INVALID" ).dump();
+
+            if( std::string( key ) == "pads" )
+                pads.push_back( wxString::FromUTF8( v.get<std::string>() ) );
+            else
+                uuids.push_back( v.get<std::string>() );
+        }
+    }
+
+    if( pads.empty() && uuids.empty() )
+        return refusal( "INVALID" ).dump();
+
+    if( pcbjam_open::busy() )
+        return refusal( "BUSY" ).dump();
+
+    FOOTPRINT_EDIT_FRAME* fr = footprintEditor();
+
+    if( !fr || !shownFootprint( fr ) )
+        return refusal( "NO_EDITOR" ).dump();
+
+    const int operation = pcbjam_plugin_edit::begin();
+
+    if( !operation )
+        return refusal( "EDIT_PENDING" ).dump();
+
+    pcbjam_collab::runOnCoroutine( fr,
+            [pads, uuids, operation]()
+            {
+                if( !pcbjam_plugin_edit::start( operation ) )
+                    return;
+
+                json result = pcbjam_plugin_edit::error( "NOT_FOUND" );
+
+                try
+                {
+                    FOOTPRINT_EDIT_FRAME* frame = footprintEditor();
+                    FOOTPRINT*            fp = shownFootprint( frame );
+                    TOOL_MANAGER*         tools = frame ? frame->GetToolManager() : nullptr;
+                    PCB_SELECTION_TOOL*   sel = tools ? tools->GetTool<PCB_SELECTION_TOOL>() : nullptr;
+                    std::vector<BOARD_ITEM*> hits;
+
+                    if( fp && sel )
+                    {
+                        for( PAD* pad : fp->Pads() )
+                        {
+                            if( std::find( pads.begin(), pads.end(), pad->GetNumber() ) != pads.end() )
+                                hits.push_back( pad );
+                        }
+
+                        for( const auto& [id, item] : childrenOf( fp ) )
+                        {
+                            const std::string text( id.AsString().ToUTF8() );
+
+                            if( std::find( uuids.begin(), uuids.end(), text ) != uuids.end()
+                                    && std::find( hits.begin(), hits.end(), item ) == hits.end() )
+                            {
+                                hits.push_back( item );
+                            }
+                        }
+                    }
+
+                    if( !hits.empty() )
+                    {
+                        tools->RunAction( ACTIONS::selectionClear );
+
+                        for( BOARD_ITEM* item : hits )
+                            sel->AddItemToSel( item );
+
+                        tools->RunAction( ACTIONS::zoomFitSelection );
+                        result = json{ { "status", "applied" }, { "added", 0 }, { "changed", 0 },
+                                       { "removed", 0 }, { "shown", (int) hits.size() } };
                     }
                 }
                 catch( ... )

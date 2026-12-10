@@ -4671,6 +4671,8 @@ EMSCRIPTEN_BINDINGS(pcbnew) {
     function("kicadFootprintPartRead", &pcbjam_part_agent_fp::footprintRead);
     function("kicadFootprintPartApply", &pcbjam_part_agent_fp::footprintApply);
     function("kicadFootprintPartOpen", &pcbjam_part_agent_fp::footprintOpen);
+    function("kicadFootprintPartCheck", &pcbjam_part_agent_fp::footprintCheck);
+    function("kicadFootprintPartShow", &pcbjam_part_agent_fp::footprintShow);
 #ifndef KICAD_MERGED_EMBIND
     // Placed-footprint usage + update-from-library (libs 0017 §2c/2d).
     function("kicadLibsFootprintUsage", &pcbLibsFootprintUsage);

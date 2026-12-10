@@ -13,6 +13,11 @@ export interface PartModule {
   /** The footprint editor's side: absent on an engine built before it. */
   kicadFootprintPartRead?(): string;
   kicadFootprintPartApply?(json: string): string;
+  /** KiCad's own check of the part on screen, and select-and-zoom: absent on an engine built before them. */
+  kicadSymbolPartCheck?(): string;
+  kicadSymbolPartShow?(json: string): string;
+  kicadFootprintPartCheck?(): string;
+  kicadFootprintPartShow?(json: string): string;
   kicadPluginEditStatus(operation: number): string;
   kicadCancelPluginEdit?(operation: number): boolean;
 }
@@ -23,7 +28,8 @@ const MESSAGES: Record<string, string> = {
   STALE: 'The part changed in the editor since it was read; read it again',
   INVALID: 'KiCad cannot read the changed part, or it has another name',
   TOOL_ACTIVE: 'The editor is busy: finish the current tool first',
-  DERIVED: 'A derived symbol cannot be changed this way yet',
+  DERIVED: 'A derived symbol takes its pins and drawing from its parent: only its fields can be changed here',
+  NOT_FOUND: 'None of those pins, pads or items is in the part on screen',
   READ_ONLY: 'This editor is read-only',
   BUSY: 'The editor is opening a file',
   EDIT_PENDING: 'Another edit is still being applied',
@@ -48,6 +54,41 @@ export function readPart(mod: PartModule, kind: PartKind): Record<string, unknow
   }
   const { ok: _ok, ...part } = answer;
   return part;
+}
+
+/** KiCad's own check of the part on screen: `{open: false}` when its editor shows none, or the engine has no such check. */
+export function checkPart(mod: PartModule, kind: PartKind): Record<string, unknown> {
+  const check = kind === 'footprint' ? mod.kicadFootprintPartCheck : mod.kicadSymbolPartCheck;
+  if (!check) return { open: false, unsupported: true };
+  const answer = JSON.parse(check.call(mod)) as { ok?: boolean; code?: string } & Record<string, unknown>;
+  if (!answer.ok) {
+    if (answer.code === 'NO_EDITOR') return { open: false };
+    throw partError(answer.code ?? 'FAILED');
+  }
+  const { ok: _ok, ...rest } = answer;
+  return rest;
+}
+
+/** Selects pins (a symbol) or pads and items (a footprint) of the part on screen and zooms to them. Changes nothing. */
+export async function showPart(mod: PartModule, request: { kind: PartKind; pins?: string[]; pads?: string[]; uuids?: string[] }, signal: AbortSignal): Promise<{ status: 'shown'; shown: number }> {
+  signal.throwIfAborted();
+  const show = request.kind === 'footprint' ? mod.kicadFootprintPartShow : mod.kicadSymbolPartShow;
+  if (!show) throw partError('NO_EDITOR');
+  const started = JSON.parse(show.call(mod, JSON.stringify(request.kind === 'footprint' ? { pads: request.pads ?? [], uuids: request.uuids ?? [] } : { pins: request.pins ?? [] })));
+  if (!started.ok || !Number.isSafeInteger(started.operation) || started.operation <= 0) throw partError(started.code ?? 'INVALID');
+  const id: number = started.operation;
+  for (let i = 0; i < 400; i++) {
+    const result = JSON.parse(mod.kicadPluginEditStatus(id));
+    if (result.status === 'applied') return { status: 'shown', shown: Number(result.shown ?? 0) };
+    if (result.status === 'error') throw partError(result.code);
+    if (result.status !== 'queued') throw partError('FAILED');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (signal.aborted) {
+      mod.kicadCancelPluginEdit?.(id);
+      signal.throwIfAborted();
+    }
+  }
+  throw partError('STILL_RUNNING');
 }
 
 /** Applies the changed body and resolves once the undo step is made. */
