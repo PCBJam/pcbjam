@@ -4,7 +4,7 @@
 // exercise a local WASM build against the live R2 CDN. This is the dev sibling of
 // scripts/deploy/build-demo.mjs (which produces the static dist/ for deploy).
 //
-//   node scripts/deploy/dev-demo.mjs [--lib-tag 10.0.3] [--cdn https://cdn.pcbjam.com]
+//   node scripts/deploy/dev-demo.mjs [--lib-tag 10.0.5] [--cdn https://cdn.pcbjam.com]
 //                                    [--wasm local|r2] [--wasm-tag <tag>]
 //                                    [--content-tag <tag>] [--port 5173]
 //
@@ -66,7 +66,7 @@ function buildLocalGallery(repoRoot, tag) {
 function parseArgs(argv) {
   const a = {
     cdn: "https://cdn.pcbjam.com",
-    libTag: "10.0.3", // live KiCad library snapshot on R2
+    libTag: "10.0.5", // live KiCad library snapshot on R2
     wasm: "local", // local | r2
     wasmTag: null, // manifest-<tag>.json when --wasm r2 (default: "latest")
     contentTag: null, // use the live CDN gallery for this tag (else build locally)
@@ -107,7 +107,7 @@ const HELP = `dev-demo.mjs — run the standalone locally in demo mode (R2-only 
 
   node scripts/deploy/dev-demo.mjs [options]
 
-  --lib-tag <tag>      KiCad lib snapshot on the CDN (default 10.0.3; "" disables → offline example libs)
+  --lib-tag <tag>      KiCad lib snapshot on the CDN (default 10.0.5; "" disables → offline example libs)
   --cdn <url>          CDN origin (default https://cdn.pcbjam.com)
   --wasm local|r2      editor binaries: local fresh build (default) or live CDN
   --wasm-tag <tag>     wasm manifest tag for --wasm r2 (default "latest" → manifest-latest.json)

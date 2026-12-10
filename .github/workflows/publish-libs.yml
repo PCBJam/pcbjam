@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       lib_tag:
-        description: "KiCad library tag to publish (kicad-symbols/footprints), e.g. 10.0.3"
+        description: "KiCad library tag to publish (kicad-symbols/footprints), e.g. 10.0.5"
         required: true
-        default: "10.0.3"
+        default: "10.0.5"
       force:
         description: "Re-publish even if the snapshot already exists (true/false)"
         default: "false"

@@ -33,7 +33,7 @@ env:
   CDN: https://cdn.pcbjam.com
   BUCKET: pcbjam-cdn
   # KiCad library snapshot the demo points at (published by publish-libs.yml).
-  LIB_TAG: "10.0.3"
+  LIB_TAG: "10.0.5"
   # kicad-packages3D snapshot the demo's lazy 3D models point at (published once
   # to libs/kicad-models/<MODELS_TAG>/ — see scripts/deploy/publish-models.ts +
   # upload-models-r2.sh; docs/features/3d-models). Empty ⇒ 3D models off.
