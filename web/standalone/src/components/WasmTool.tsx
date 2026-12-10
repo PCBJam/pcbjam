@@ -741,6 +741,14 @@ export function WasmTool({
       frontTab(AI_OFFER_PANEL);
     }
   };
+  // `?ai=1` on the page's address (the web app's "Open in editor with AI" beside a part's review): the chat
+  // opens once it is there for this person, as its row in the menu would open it.
+  const aiAsked = React.useRef(typeof window !== "undefined" && new URLSearchParams(window.location.search).get("ai") === "1");
+  React.useEffect(() => {
+    if (!aiAsked.current || !aiPluginKey) return;
+    aiAsked.current = false;
+    openAi();
+  }, [aiPluginKey]);
   // The chat is on screen, however it got there (its row, the notes' button, the panel the
   // editor reopened): its "new" dot has done its job.
   const aiShown = !!aiPluginKey && pluginView?.kind === "plugin" && pluginView.id === aiPluginKey;
