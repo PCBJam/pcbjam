@@ -65,7 +65,8 @@ export interface LibsSyncState {
   total: number;
   /** How many of them are already cached locally. */
   warm: number;
-  /** Bytes still to download to warm the rest (publish-time bundle sizes). */
+  /** Bytes still to download to warm the rest: publish-time bundle sizes, or
+   *  the size of a pack when one download covers them (cdn-source.ts). */
   coldBytes: number;
   /** False when the CDN carries no size info (old tag) — coldBytes is then 0
    *  and meaningless even though cold libs exist. */

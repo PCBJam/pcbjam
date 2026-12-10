@@ -2,6 +2,13 @@ import { peekNamespaces, SyncStack, type SyncStackOptions } from "@pcbjam/sync-c
 import { mapLimit } from "@pcbjam/shared";
 import type { LibInfo, LibItemInfo, LibsSource, LibsSyncState } from "./source";
 import { createLibIndexStore, peekLookups, type LibIndexStore } from "./lib-index-store";
+import {
+  CDN_PACK_SCHEMA,
+  withCdnLibPack,
+  type CdnPackInfo,
+  type CdnPackPlan,
+  type CdnPacksFile,
+} from "./cdn-lib-pack";
 
 /**
  * A read-only, no-backend `LibsSource` that serves the FULL default KiCad symbol
@@ -17,9 +24,18 @@ import { createLibIndexStore, peekLookups, type LibIndexStore } from "./lib-inde
  *   fp-index.json            footprint index: per-lib [name, uniquePadCount]
  *   sizes.json               per-lib bundle byte counts (consent dialog; may
  *                            be absent on tags published before it existed)
+ *   pack.json                the packs: per kind { file, bytes, rawBytes, libs }
+ *   pack-<kind>.bin          every bundle of one kind in one brotli file
+ *                            (cdn-lib-pack.ts; absent on tags published
+ *                            before packs existed: per-lib bundles then)
  *   <libId>/manifest         per-lib SyncManifest (GET .../manifest)
  *   <libId>/bundle           per-lib bundle: manifest + all bodies (cold init)
  * Item paths inside a lib follow the `"<kind>/<name>"` scheme.
+ *
+ * A lib's `id` is opaque here (storage key, cache namespace, lib-table URI);
+ * its `name` is the nickname. publish-libs makes the id unique across kinds
+ * (`<kind>-<name>`): KiCad has 22 names that are both a symbol and a footprint
+ * library, and tags published with the bare name as id hold only one of each.
  */
 
 interface CdnLibEntry {
@@ -44,7 +60,14 @@ export function cdnLibsSource(
   manifestUrl: string,
   // Test seam: inject fetch + an in-memory store (SyncStack defaults to real
   // fetch + IndexedDB). Production passes nothing.
-  opts?: Pick<SyncStackOptions, "fetchImpl" | "storeFactory"> & { libIndex?: LibIndexStore },
+  opts?: Pick<SyncStackOptions, "fetchImpl" | "storeFactory"> & {
+    libIndex?: LibIndexStore;
+    /** False: never use the packs (per-lib bundles, as before them). */
+    pack?: boolean;
+    /** How long an unused decoded pack is kept (cdn-lib-pack.ts). */
+    packIdleMs?: number;
+    log?: (msg: string) => void;
+  },
 ): LibsSource {
   const baseDir = manifestUrl.replace(/\/[^/]*$/, ""); // <cdn>/libs/kicad/<tag>
   const fetchImpl = opts?.fetchImpl ?? fetch;
@@ -121,6 +144,85 @@ export function cdnLibsSource(
     })());
   };
 
+  // The snapshot's packs (pack.json). A 404 is a stable answer (a tag published
+  // without packs) and is kept; any other failure is not, so a boot-time fetch
+  // blip does not cost the session its packs.
+  let packsP: Promise<CdnPacksFile | null> | null = null;
+  const loadPacks = (): Promise<CdnPacksFile | null> => {
+    if (opts?.pack === false) return Promise.resolve(null);
+    return (packsP ??= (async () => {
+      const r = await fetchImpl(`${baseDir}/pack.json`, { cache: "no-store" });
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error(`cdn pack.json ${r.status}`);
+      const file = (await r.json()) as CdnPacksFile;
+      return file.schema === CDN_PACK_SCHEMA ? file : null;
+    })().catch(() => {
+      packsP = null;
+      return null;
+    }));
+  };
+
+  const namespaceOf = (tag: string, libId: string) => `kicad:${tag}:${libId}`;
+
+  /** The libs among `libs` that are not in the browser yet. A read-only probe
+   *  (never downloads) of the namespaces openStack uses, under the same default
+   *  "sync:" IDB prefix as the SyncStack it fronts. */
+  const coldLibs = async (m: CdnLibsManifest, libs: CdnLibEntry[]): Promise<CdnLibEntry[]> => {
+    const peeked = await peekNamespaces(
+      libs.map((l) => namespaceOf(m.tag, l.id)),
+      opts?.storeFactory ? { storeFactory: opts.storeFactory } : undefined,
+    );
+    return libs.filter((l) => !peeked.get(namespaceOf(m.tag, l.id)));
+  };
+
+  /** The pack, when it is a smaller download than the per-lib bundles of these
+   *  cold libs of its kind. Without sizes.json a lib counts as the pack's average. */
+  const packWorthIt = (
+    info: CdnPackInfo | undefined,
+    cold: CdnLibEntry[],
+    sizes: CdnLibsSizes | null,
+  ): CdnPackInfo | null => {
+    if (!info || cold.length === 0 || !/^[\w.-]+$/.test(info.file)) return null;
+    const perLib = sizes
+      ? cold.reduce((n, l) => n + (sizes.libs[l.id] ?? 0), 0)
+      : (cold.length * info.rawBytes) / Math.max(1, info.libs);
+    return perLib > info.bytes ? info : null;
+  };
+
+  const packGroupOf = async (libId: string): Promise<string | null> => {
+    const packs = await loadPacks();
+    if (!packs) return null;
+    const lib = (await loadManifest()).libs.find((l) => l.id === libId);
+    return lib && packs.packs[lib.kind] ? lib.kind : null;
+  };
+  const planPack = async (kind: string): Promise<CdnPackPlan | null> => {
+    const m = await loadManifest();
+    const [sizes, packs, cold] = await Promise.all([
+      loadSizes(),
+      loadPacks(),
+      coldLibs(
+        m,
+        m.libs.filter((l) => l.kind === kind),
+      ),
+    ]);
+    const info = packWorthIt(packs?.packs[kind], cold, sizes);
+    return info
+      ? { url: `${baseDir}/${info.file}`, versionId: m.tag, pending: cold.map((l) => l.id) }
+      : null;
+  };
+  // What the per-lib stacks fetch through: a cold bundle comes out of its
+  // kind's pack when that is the smaller download.
+  const stackFetch =
+    opts?.pack === false
+      ? opts.fetchImpl
+      : withCdnLibPack((input, init) => fetchImpl(input, init), {
+          baseDir,
+          groupOf: packGroupOf,
+          plan: planPack,
+          idleMs: opts?.packIdleMs,
+          log: opts?.log,
+        });
+
   // One lazily-opened SyncStack per lib (its IDB store is keyed by namespace, so
   // a lib is cached once and reused across opens).
   const stacks = new Map<string, Promise<SyncStack>>();
@@ -131,11 +233,11 @@ export function cdnLibsSource(
         const m = await loadManifest();
         const stack = new SyncStack({
           // Not `...opts` wholesale: the index store isn't a SyncStack option.
-          fetchImpl: opts?.fetchImpl,
+          fetchImpl: stackFetch,
           storeFactory: opts?.storeFactory,
           layers: [
             {
-              namespace: `kicad:${m.tag}:${libId}`,
+              namespace: namespaceOf(m.tag, libId),
               kind: "static",
               url: `${baseDir}/${encodeURIComponent(libId)}`,
               // The tag is in the URL and the namespace, and publish-libs
@@ -179,22 +281,31 @@ export function cdnLibsSource(
     async syncState(kind): Promise<LibsSyncState> {
       const m = await loadManifest();
       const libs = m.libs.filter((l) => !kind || l.kind === kind);
-      const [sizes, peeked] = await Promise.all([
+      const [sizes, packs, cold] = await Promise.all([
         loadSizes(),
-        // Read-only probe (never downloads); same namespaces openStack uses,
-        // same default "sync:" IDB prefix as the SyncStack it fronts.
-        peekNamespaces(
-          libs.map((l) => `kicad:${m.tag}:${l.id}`),
-          opts?.storeFactory ? { storeFactory: opts.storeFactory } : undefined,
-        ),
+        loadPacks(),
+        coldLibs(m, libs),
       ]);
-      let warm = 0;
+      // What a cold start downloads: per kind, its pack when planPack will pick
+      // it, the per-lib bundles otherwise.
       let coldBytes = 0;
-      for (const l of libs) {
-        if (peeked.get(`kicad:${m.tag}:${l.id}`)) warm++;
-        else coldBytes += sizes?.libs[l.id] ?? 0;
+      let allPacked = cold.length > 0;
+      for (const k of new Set(cold.map((l) => l.kind))) {
+        const ofKind = cold.filter((l) => l.kind === k);
+        const pack = packWorthIt(packs?.packs[k], ofKind, sizes);
+        if (pack) {
+          coldBytes += pack.bytes;
+        } else {
+          allPacked = false;
+          for (const l of ofKind) coldBytes += sizes?.libs[l.id] ?? 0;
+        }
       }
-      return { total: libs.length, warm, coldBytes, sizesKnown: sizes !== null };
+      return {
+        total: libs.length,
+        warm: libs.length - cold.length,
+        coldBytes,
+        sizesKnown: sizes !== null || allPacked,
+      };
     },
     async presync(opts): Promise<void> {
       const { kind, concurrency = 8, onProgress, signal } = opts ?? {};

@@ -402,7 +402,8 @@ export interface LibsBootPreload {
 }
 
 /** The official-library pack (libs 0026) answers first-run bundle requests;
- *  `?libpack=0` turns it off (per-library bundles, as before). */
+ *  `?libpack=0` turns it off (per-library bundles, as before). The demo's CDN
+ *  snapshot packs (cdn-lib-pack.ts) follow the same switch. */
 function libPackEnabled(): boolean {
   if (typeof window === "undefined") return true;
   return new URLSearchParams(window.location.search).get("libpack") !== "0";
@@ -447,7 +448,11 @@ export function libsSourceConfig(
         ? staticLibsSource()
         : kind === "cdn"
           ? CDN_LIBS_MANIFEST_URL
-            ? cdnLibsSource(CDN_LIBS_MANIFEST_URL)
+            ? // `?libpack=0` here too: per-lib bundles, not the snapshot's packs.
+              cdnLibsSource(CDN_LIBS_MANIFEST_URL, {
+                pack: libPackEnabled(),
+                log: (m) => console.log(m),
+              })
             : staticLibsSource() // misconfigured cdn ⇒ offline fallback
           : kind === "synced"
             ? // Remote listing + per-lib sync stacks (IDB cache, realtime,

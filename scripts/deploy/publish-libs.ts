@@ -13,15 +13,24 @@
 // per tag: if <prefix>/<libTag>/manifest.json already exists it SKIPS the whole
 // run (override with --force) — so it's decoupled from the app/demo deploy.
 //
-// Per lib `<prefix>/<libTag>/<lib>/`:
+// Per lib `<prefix>/<libTag>/<id>/`, `<id>` being `<kind>-<lib>` (lib/libs-snapshot.ts:
+// KiCad uses 22 names for both a symbol and a footprint library, so the bare
+// name is not a key):
 //   manifest   SyncManifest { version, entries: { "<kind>/<name>": {hash,size,mtime} } }
 //   bundle     encodeBundle(manifest, bodies)  — cold-init payload (all bodies)
+// + `<prefix>/<libTag>/pack-<kind>.bin`: every bundle of one kind in one brotli
+//   file (Content-Encoding: br), and `pack.json` { schema, tag, packs: { <kind>:
+//   { file, bytes, rawBytes, libs } } } pointing at them. A first visit downloads
+//   two files of a few MB, not ~380 uncompressed bundles (~500 MB). Put before
+//   manifest.json, so a published tag always has its packs.
+//   `--compress none` stores them raw, for a local layout behind a plain static
+//   server (which cannot send Content-Encoding); the client then never picks them.
 // + top `<prefix>/<libTag>/manifest.json` { schema, tag, libs:[{id,name,kind,itemCount}] }
 // + `<prefix>/<libTag>/fp-index.json` { schema, tag, libs: { <libId>: [[name, pads], …] } }
 //   — the publish-time footprint index: unique electrical pad count per footprint,
 //   so the editor's symbol-chooser footprint selector can filter EVERY footprint
 //   lib without fat-loading a single body (kicad pcbnew.cpp `filterFootprints`).
-// + `<prefix>/<libTag>/sizes.json` { schema, tag, libs: { <libId>: <bundleBytes> } }
+// + `<prefix>/<libTag>/sizes.json` { schema, tag, libs: { <id>: <bundleBytes> } }
 //   — per-lib bundle byte counts for the standalone's download-consent dialog
 //   (standalone-load-ux 0001). A SEPARATE key (not a manifest.json field) on
 //   purpose: manifest.json is stored IMMUTABLE, so re-putting it to add sizes
@@ -29,15 +38,27 @@
 // All immutable (content is pinned by the tag).
 // A tag published before fp-index.json / sizes.json existed gets a TOP-UP run:
 // bundles/manifests are skipped (immutable + present), only the missing index
-// and/or sizes files are computed (pure local work) and put.
+// and/or sizes files are computed (pure local work) and put. A top-up never
+// adds packs, and keeps the ids of the tag's manifest.json (schema 1: bare names).
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { extractAllLibs } from "../../web/backend/src/extract/extract-libs.js";
 import { countUniquePads } from "../../web/backend/src/extract/kicad-pretty.js";
-import { encodeBundle, type SyncManifest } from "../../web/pcbjam-shared/src/sync-wire.js";
 import { IMMUTABLE, makeStore, putJSON, sha256hex } from "./lib/cdn-store.mjs";
+import {
+  CDN_LIB_KINDS,
+  CDN_LIBS_SCHEMA,
+  CDN_PACK_SCHEMA,
+  cdnPackFile,
+  encodeCdnPack,
+  snapshotLib,
+  type CdnLibKind,
+  type CdnPacksFile,
+  type SnapshotLib,
+} from "./lib/libs-snapshot.js";
 
 // Upstream KiCad library repos (full set lives here; tagged per KiCad release).
 const SYMBOLS_URL = "https://gitlab.com/kicad/libraries/kicad-symbols.git";
@@ -54,6 +75,8 @@ interface Args {
   remote: boolean;
   prefix: string;
   force: boolean;
+  compress: "br" | "none";
+  quality: number;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -68,6 +91,8 @@ function parseArgs(argv: string[]): Args {
     remote: false,
     prefix: "libs/kicad",
     force: false,
+    compress: "br",
+    quality: 9,
   };
   for (let i = 2; i < argv.length; i++) {
     const next = () => argv[++i]!;
@@ -84,10 +109,16 @@ function parseArgs(argv: string[]): Args {
       case "--remote": a.remote = true; break;
       case "--prefix": a.prefix = next(); break;
       case "--force": a.force = true; break;
+      // The packs: brotli (default) or raw. Quality 9 with the largest standard
+      // window is what the platform's library pack uses: ~45x on these bundles.
+      case "--compress": a.compress = next() as "br" | "none"; break;
+      case "--quality": a.quality = Number(next()); break;
       default: throw new Error(`unknown arg: ${argv[i]}`);
     }
   }
   if (!a.libTag) throw new Error("--lib-tag <kicad library tag> is required");
+  if (a.compress !== "br" && a.compress !== "none")
+    throw new Error("--compress takes br or none");
   if (!a.symbolsSrc && !a.footprintsSrc && !a.clone)
     throw new Error("need --clone <dir>, or --symbols-src / --footprints-src");
   if (a.driver === "local" && !a.out) a.out = ".cdn-out";
@@ -107,19 +138,41 @@ function cloneFull(url: string, dest: string, ref: string): void {
   });
 }
 
+/** A pack as stored. LGWIN 24 is the largest window a browser decodes; the
+ *  bundles repeat each other far beyond the default 4 MB one. */
+function compressPack(
+  raw: Uint8Array,
+  a: Pick<Args, "compress" | "quality">,
+): { bytes: Uint8Array; encoding: "br" | null } {
+  if (a.compress === "none") return { bytes: raw, encoding: null };
+  return {
+    bytes: brotliCompressSync(raw, {
+      params: {
+        [zlibConstants.BROTLI_PARAM_QUALITY]: a.quality,
+        [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
+        [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
+      },
+    }),
+    encoding: "br",
+  };
+}
+
 async function main(): Promise<void> {
   const a = parseArgs(process.argv);
   const store = makeStore(a.driver, a);
-  const enc = new TextEncoder();
-  const topKey = `${a.prefix}/${a.libTag}/manifest.json`;
-  const indexKey = `${a.prefix}/${a.libTag}/fp-index.json`;
-  const sizesKey = `${a.prefix}/${a.libTag}/sizes.json`;
+  const base = `${a.prefix}/${a.libTag}`;
+  const topKey = `${base}/manifest.json`;
+  const indexKey = `${base}/fp-index.json`;
+  const sizesKey = `${base}/sizes.json`;
 
   // Skip-if-exists: the snapshot is immutable + content-pinned by the tag.
   // A tag published before fp-index.json / sizes.json existed drops into a
   // TOP-UP run: recompute + put just the missing derived files (pure local
   // work; no bundle/manifest puts).
-  const published = !a.force && !!store.getJSON(topKey);
+  const top = a.force ? null : (store.getJSON(topKey) as { schema?: number } | null);
+  const published = !!top;
+  // A top-up prices the ids the tag's manifest.json lists.
+  const legacyIds = published && (top?.schema ?? 1) < CDN_LIBS_SCHEMA;
   const haveIndex = published && !!store.getJSON(indexKey);
   const haveSizes = published && !!store.getJSON(sizesKey);
   if (published && haveIndex && haveSizes) {
@@ -153,9 +206,13 @@ async function main(): Promise<void> {
   const topLibs: Array<{ id: string; name: string; kind: string; itemCount: number }> = [];
   const fpIndexLibs: Record<string, Array<[string, number]>> = {};
   const sizesLibs: Record<string, number> = {};
+  // A fresh publish keeps every bundle until its kind's pack is built (~500 MB).
+  const packLibs: Record<CdnLibKind, SnapshotLib[]> = { symbol: [], footprint: [] };
   let totalItems = 0;
-  for (const { lib, kind, items } of libs) {
+  for (const extracted of libs) {
+    const { lib, kind, items } = extracted;
     if (kind === "footprint" && !haveIndex) {
+      // Keyed by the library's name: the editor reads these as nicknames.
       fpIndexLibs[lib] = items.map((it) => [it.name, countUniquePads(it.body)]);
     }
     // bundles/manifests already live under a published tag; a sizes top-up
@@ -163,32 +220,51 @@ async function main(): Promise<void> {
     // sources) to measure it — nothing is re-put.
     if (published && haveSizes) continue;
 
-    const bodies = items.map(
-      (it): [string, Uint8Array] => [`${it.kind}/${it.name}`, enc.encode(it.body)],
-    );
-    const entries: SyncManifest["entries"] = {};
-    for (const [path, body] of bodies) {
-      entries[path] = { hash: sha256hex(body), size: body.length, mtime: 0 };
-    }
-    const manifest: SyncManifest = { version: 1, entries };
-    const bundle = encodeBundle(manifest, bodies);
-    sizesLibs[lib] = bundle.byteLength;
+    const snap = snapshotLib(extracted, sha256hex, legacyIds);
+    sizesLibs[snap.id] = snap.bundle.byteLength;
     if (published) continue;
 
-    const base = `${a.prefix}/${a.libTag}/${lib}`;
-    putJSON(store, `${base}/manifest`, manifest, IMMUTABLE);
-    store.put(`${base}/bundle`, bundle, {
+    putJSON(store, `${base}/${snap.id}/manifest`, snap.manifest, IMMUTABLE);
+    store.put(`${base}/${snap.id}/bundle`, snap.bundle, {
       contentType: "application/octet-stream",
       contentEncoding: null,
       cacheControl: IMMUTABLE,
     });
-    topLibs.push({ id: lib, name: lib, kind, itemCount: items.length });
+    topLibs.push({ id: snap.id, name: snap.name, kind, itemCount: snap.itemCount });
+    packLibs[kind].push(snap);
     totalItems += items.length;
   }
 
   if (!published) {
+    // The packs go up before manifest.json, the key that makes the tag visible.
+    const packs: CdnPacksFile["packs"] = {};
+    for (const kind of CDN_LIB_KINDS) {
+      if (packLibs[kind].length === 0) continue;
+      const raw = encodeCdnPack(packLibs[kind], a.libTag!);
+      const { bytes, encoding } = compressPack(raw, a);
+      store.put(`${base}/${cdnPackFile(kind)}`, bytes, {
+        contentType: "application/octet-stream",
+        contentEncoding: encoding,
+        cacheControl: IMMUTABLE,
+      });
+      packs[kind] = {
+        file: cdnPackFile(kind),
+        bytes: bytes.byteLength,
+        rawBytes: raw.byteLength,
+        libs: packLibs[kind].length,
+      };
+      console.log(
+        `publish-libs: ${kind} pack: ${packLibs[kind].length} libs, ` +
+          `${(raw.byteLength / 1e6).toFixed(1)} MB → ${(bytes.byteLength / 1e6).toFixed(1)} MB` +
+          (encoding ? ` (${encoding} q${a.quality})` : " (raw)"),
+      );
+      packLibs[kind] = [];
+    }
+    const packsFile: CdnPacksFile = { schema: CDN_PACK_SCHEMA, tag: a.libTag!, packs };
+    putJSON(store, `${base}/pack.json`, packsFile, IMMUTABLE);
+
     topLibs.sort((x, y) => x.id.localeCompare(y.id));
-    putJSON(store, topKey, { schema: 1, tag: a.libTag, libs: topLibs }, IMMUTABLE);
+    putJSON(store, topKey, { schema: CDN_LIBS_SCHEMA, tag: a.libTag, libs: topLibs }, IMMUTABLE);
   }
   if (!haveIndex) {
     putJSON(store, indexKey, { schema: 1, tag: a.libTag, libs: fpIndexLibs }, IMMUTABLE);
