@@ -120,8 +120,12 @@ async function main() {
     // shell, the CI environment or a local .env file must not turn the editor
     // into a no-backend build (VITE_BACKEND=none stops the status client, the
     // sign-in lookup, part copy, team fonts and report sending), add the
-    // demo's "Open PCBJam" link, or give it the demo's page head.
+    // demo's "Open PCBJam" link, or give it the demo's page head. The demo's
+    // libs manifest address is not read by the editor (VITE_LIBS_SOURCE is
+    // "synced" below), but a value would pull the demo's libs loader into the
+    // bundle as dead weight.
     VITE_BACKEND: "",
+    VITE_LIBS_MANIFEST_URL: "",
     VITE_PRODUCT_URL: "",
     VITE_PAGE_TITLE: "",
     VITE_PAGE_DESCRIPTION: "",

@@ -3,11 +3,9 @@
 // reads. No node APIs in here, so the standalone's unit tests can build a
 // snapshot and read it back through the real client (cdn-snapshot.test.ts).
 
-import { encodeLibPack } from "../../../web/pcbjam-shared/src/lib-pack.js";
 import { encodeBundle, type SyncManifest } from "../../../web/pcbjam-shared/src/sync-wire.js";
 
 export type CdnLibKind = "symbol" | "footprint";
-export const CDN_LIB_KINDS: readonly CdnLibKind[] = ["symbol", "footprint"];
 
 /**
  * Top manifest schema. 2: a library's id carries its kind (cdnLibId).
@@ -31,7 +29,9 @@ export interface SnapshotLib {
   kind: CdnLibKind;
   itemCount: number;
   manifest: SyncManifest;
-  /** encodeBundle(manifest, bodies): the cold-init payload. */
+  /** encodeBundle(manifest, bodies): the cold-init payload, before compression.
+   *  A published bundle is stored brotli-compressed (Content-Encoding: br); the
+   *  browser undoes that, so the client reads these bytes. */
   bundle: Uint8Array;
 }
 
@@ -64,37 +64,19 @@ export function snapshotLib(
   };
 }
 
-/** `pack.json` schema (the pointer to a snapshot's packs). */
-export const CDN_PACK_SCHEMA = 1;
-
-/** A kind's pack, next to the top manifest. */
-export const cdnPackFile = (kind: CdnLibKind): string => `pack-${kind}.bin`;
-
-export interface CdnPackInfo {
-  file: string;
-  /** Stored size: what a browser downloads. */
-  bytes: number;
-  /** Decoded size: the bundles of every library in it. */
-  rawBytes: number;
-  libs: number;
-}
-
-export interface CdnPacksFile {
-  schema: number;
-  tag: string;
-  packs: Partial<Record<CdnLibKind, CdnPackInfo>>;
-}
-
 /**
- * Every library of one kind in one file, before compression: the per-library
- * bundles, byte for byte, in the shared pack format (pcbjam-shared lib-pack.ts,
- * the one the platform's official-library pack uses). The tag stands in for the
- * version id: a snapshot is one version of each library.
+ * One entry of fp-index.json: `[key, [[footprint name, unique pads], ...]]`.
+ * The key is the library's ID, not its nickname: the editor looks a library up
+ * in the index by the tail of its lib-table URI, `/mnt/pcbjam/<id>` (kicad
+ * pcbnew.cpp `filterFootprints`), and skips a library the index does not have.
  */
-export function encodeCdnPack(libs: readonly SnapshotLib[], tag: string): Uint8Array {
-  return encodeLibPack(
-    [...libs]
-      .sort((x, y) => x.id.localeCompare(y.id))
-      .map((l) => ({ libId: l.id, versionId: tag, name: l.name, bundle: l.bundle })),
-  );
+export function fpIndexEntry(
+  lib: { lib: string; items: ReadonlyArray<{ name: string; body: string }> },
+  countPads: (body: string) => number,
+  legacyIds = false,
+): [string, Array<[string, number]>] {
+  return [
+    cdnLibId("footprint", lib.lib, legacyIds),
+    lib.items.map((it) => [it.name, countPads(it.body)]),
+  ];
 }

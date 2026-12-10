@@ -9,12 +9,41 @@ import type { LibInfo, LibItemInfo, LibsSource } from "./source";
  * lib; no `createLib`/`saveItemBody` is exposed (the editor opens this origin to
  * browse, not to write — matching today's read-only-origin behavior).
  */
-export function scopedLibsSource(base: LibsSource, libId: string): LibsSource {
+export function scopedLibsSource(
+  base: LibsSource,
+  libId: string,
+  opts?: {
+    /**
+     * When no library has the id `libId`, take it as a library NAME. For a
+     * source whose ids once were the names: the demo's CDN snapshots before
+     * their ids carried the kind (`/libs/Device` is `symbol-Device` now), so an
+     * address saved back then still opens its library. A name that is both a
+     * symbol and a footprint library (`Jumper`) scopes to both; each editor
+     * lists only its own kind.
+     */
+    byName?: boolean;
+  },
+): LibsSource {
+  let idsP: Promise<ReadonlySet<string>> | null = null;
+  /** The ids this scope shows: none when the list was read and has no such
+   *  library. Not kept when the list can't be had. */
+  const scopedIds = (): Promise<ReadonlySet<string>> => {
+    if (!opts?.byName) return Promise.resolve(new Set([libId]));
+    return (idsP ??= (async () => {
+      const all = await base.listLibs();
+      if (all.some((l) => l.id === libId)) return new Set([libId]);
+      return new Set(all.filter((l) => l.name === libId).map((l) => l.id));
+    })().catch(() => {
+      idsP = null;
+      return new Set([libId]);
+    }));
+  };
+  const scopedLibs = async (kind?: string): Promise<LibInfo[]> => {
+    const [all, ids] = await Promise.all([base.listLibs(kind), scopedIds()]);
+    return all.filter((l) => ids.has(l.id));
+  };
   return {
-    async listLibs(kind?: string): Promise<LibInfo[]> {
-      const all = await base.listLibs(kind);
-      return all.filter((l) => l.id === libId);
-    },
+    listLibs: scopedLibs,
     listItems(id: string): Promise<LibItemInfo[]> {
       return base.listItems(id);
     },
@@ -28,7 +57,7 @@ export function scopedLibsSource(base: LibsSource, libId: string): LibsSource {
       ? { getAllItems: (id: string) => base.getAllItems!(id) }
       : {}),
     // Pre-sync ONLY the scoped lib — NOT the base's whole catalog (that's what a
-    // bare `base.presync()` would do). Opening the one lib via listItems warms its
+    // bare `base.presync()` would do). Opening the lib via listItems warms its
     // bundle into IDB. Gated on the base being cache-capable (it exposes presync);
     // per-item remote has no client cache to warm.
     ...(base.presync
@@ -36,13 +65,27 @@ export function scopedLibsSource(base: LibsSource, libId: string): LibsSource {
           presync: async (
             o?: Parameters<NonNullable<LibsSource["presync"]>>[0],
           ): Promise<void> => {
-            o?.onProgress?.({ done: 0, total: 1, current: libId });
-            try {
-              await base.listItems(libId);
-            } catch {
-              // best-effort: the lib still loads lazily on demand
+            // By id: just that lib, as ever. By name: the libs of the asked
+            // kind that the scope shows (a name can be one of each kind).
+            let ids: string[] = [libId];
+            if (opts?.byName) {
+              try {
+                ids = (await scopedLibs(o?.kind)).map((l) => l.id);
+              } catch {
+                ids = [];
+              }
             }
-            o?.onProgress?.({ done: 1, total: 1, current: libId });
+            o?.onProgress?.({ done: 0, total: ids.length, current: ids[0] ?? libId });
+            for (const [i, id] of ids.entries()) {
+              if (o?.signal?.aborted) return;
+              try {
+                await base.listItems(id);
+              } catch {
+                // best-effort: the lib still loads lazily on demand
+              }
+              if (o?.signal?.aborted) return;
+              o?.onProgress?.({ done: i + 1, total: ids.length, current: id });
+            }
           },
         }
       : {}),

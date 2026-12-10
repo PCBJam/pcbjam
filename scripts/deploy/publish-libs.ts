@@ -17,29 +17,30 @@
 // KiCad uses 22 names for both a symbol and a footprint library, so the bare
 // name is not a key):
 //   manifest   SyncManifest { version, entries: { "<kind>/<name>": {hash,size,mtime} } }
-//   bundle     encodeBundle(manifest, bodies)  — cold-init payload (all bodies)
-// + `<prefix>/<libTag>/pack-<kind>.bin`: every bundle of one kind in one brotli
-//   file (Content-Encoding: br), and `pack.json` { schema, tag, packs: { <kind>:
-//   { file, bytes, rawBytes, libs } } } pointing at them. A first visit downloads
-//   two files of a few MB, not ~380 uncompressed bundles (~500 MB). Put before
-//   manifest.json, so a published tag always has its packs.
-//   `--compress none` stores them raw, for a local layout behind a plain static
-//   server (which cannot send Content-Encoding); the client then never picks them.
-// + top `<prefix>/<libTag>/manifest.json` { schema, tag, libs:[{id,name,kind,itemCount}] }
-// + `<prefix>/<libTag>/fp-index.json` { schema, tag, libs: { <libId>: [[name, pads], …] } }
+//   bundle     encodeBundle(manifest, bodies)  — cold-init payload (all bodies),
+//              stored brotli-compressed with Content-Encoding: br (the browser
+//              undoes it): ~12 MB for the whole set, where the raw bundles are
+//              ~530 MB. `--compress none` stores them raw; it is the default of
+//              `--driver local`, whose layout a plain static server serves
+//              (dev-demo --libs-local) and such a server sends no Content-Encoding.
+// + `<prefix>/<libTag>/fp-index.json` { schema, tag, libs: { <id>: [[name, pads], …] } }
 //   — the publish-time footprint index: unique electrical pad count per footprint,
 //   so the editor's symbol-chooser footprint selector can filter EVERY footprint
-//   lib without fat-loading a single body (kicad pcbnew.cpp `filterFootprints`).
-// + `<prefix>/<libTag>/sizes.json` { schema, tag, libs: { <id>: <bundleBytes> } }
-//   — per-lib bundle byte counts for the standalone's download-consent dialog
-//   (standalone-load-ux 0001). A SEPARATE key (not a manifest.json field) on
-//   purpose: manifest.json is stored IMMUTABLE, so re-putting it to add sizes
-//   could serve stale from edge caches; a new key can't.
-// All immutable (content is pinned by the tag).
-// A tag published before fp-index.json / sizes.json existed gets a TOP-UP run:
-// bundles/manifests are skipped (immutable + present), only the missing index
-// and/or sizes files are computed (pure local work) and put. A top-up never
-// adds packs, and keeps the ids of the tag's manifest.json (schema 1: bare names).
+//   lib without fat-loading a single body (kicad pcbnew.cpp `filterFootprints`,
+//   which finds a library by its id: the tail of its lib-table URI).
+// + `<prefix>/<libTag>/sizes.json` { schema, tag, libs: { <id>: <storedBundleBytes> } }
+//   — what each bundle costs to download (its stored size), for the standalone's
+//   download-consent dialog (standalone-load-ux 0001).
+// + top `<prefix>/<libTag>/manifest.json` { schema, tag, libs:[{id,name,kind,itemCount}] }
+//   — put LAST: it is the key that makes the tag visible, so a run that dies
+//   earlier leaves nothing a client reads, and the next run starts over.
+// All immutable (content is pinned by the tag): never rewrite a published tag in
+// place. Browsers keep what they fetched and do not ask again, so changed bytes
+// under the same tag reach some visitors and not others. Changed bytes get a new tag.
+// A schema 1 tag (ids are bare names, bundles raw) published before fp-index.json /
+// sizes.json existed gets a TOP-UP run: bundles/manifests are skipped (immutable +
+// present), only the missing index and/or sizes files are computed (pure local
+// work) and put, with the ids of that tag's manifest.json.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
@@ -48,17 +49,7 @@ import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { extractAllLibs } from "../../web/backend/src/extract/extract-libs.js";
 import { countUniquePads } from "../../web/backend/src/extract/kicad-pretty.js";
 import { IMMUTABLE, makeStore, putJSON, sha256hex } from "./lib/cdn-store.mjs";
-import {
-  CDN_LIB_KINDS,
-  CDN_LIBS_SCHEMA,
-  CDN_PACK_SCHEMA,
-  cdnPackFile,
-  encodeCdnPack,
-  snapshotLib,
-  type CdnLibKind,
-  type CdnPacksFile,
-  type SnapshotLib,
-} from "./lib/libs-snapshot.js";
+import { CDN_LIBS_SCHEMA, fpIndexEntry, snapshotLib } from "./lib/libs-snapshot.js";
 
 // Upstream KiCad library repos (full set lives here; tagged per KiCad release).
 const SYMBOLS_URL = "https://gitlab.com/kicad/libraries/kicad-symbols.git";
@@ -75,7 +66,8 @@ interface Args {
   remote: boolean;
   prefix: string;
   force: boolean;
-  compress: "br" | "none";
+  /** null: brotli on R2, raw in a local layout. */
+  compress: "br" | "none" | null;
   quality: number;
 }
 
@@ -91,7 +83,7 @@ function parseArgs(argv: string[]): Args {
     remote: false,
     prefix: "libs/kicad",
     force: false,
-    compress: "br",
+    compress: null,
     quality: 9,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -109,15 +101,15 @@ function parseArgs(argv: string[]): Args {
       case "--remote": a.remote = true; break;
       case "--prefix": a.prefix = next(); break;
       case "--force": a.force = true; break;
-      // The packs: brotli (default) or raw. Quality 9 with the largest standard
-      // window is what the platform's library pack uses: ~45x on these bundles.
+      // How a bundle is stored: br (default on R2) or none (default in a local
+      // layout). Quality 9 with the largest standard window: ~45x on these bundles.
       case "--compress": a.compress = next() as "br" | "none"; break;
       case "--quality": a.quality = Number(next()); break;
       default: throw new Error(`unknown arg: ${argv[i]}`);
     }
   }
   if (!a.libTag) throw new Error("--lib-tag <kicad library tag> is required");
-  if (a.compress !== "br" && a.compress !== "none")
+  if (a.compress !== null && a.compress !== "br" && a.compress !== "none")
     throw new Error("--compress takes br or none");
   if (!a.symbolsSrc && !a.footprintsSrc && !a.clone)
     throw new Error("need --clone <dir>, or --symbols-src / --footprints-src");
@@ -125,10 +117,24 @@ function parseArgs(argv: string[]): Args {
   return a;
 }
 
-/** Shallow full clone of a lib repo at a tag (idempotent: skip if present). */
+/** Shallow full clone of a lib repo at a tag (idempotent: reuse one that is
+ *  there, when it is at that tag: a snapshot is named after it). */
 function cloneFull(url: string, dest: string, ref: string): void {
   if (existsSync(dest)) {
-    console.log(`clone: ${dest} present — reusing`);
+    const rev = (r: string) =>
+      execFileSync("git", ["-C", dest, "rev-parse", "--verify", "--quiet", r], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    let atRef = false;
+    try {
+      atRef = rev("HEAD") === rev(`refs/tags/${ref}^{commit}`);
+    } catch {
+      /* no such tag there */
+    }
+    if (!atRef)
+      throw new Error(`clone: ${dest} is present but not at ${ref}: remove it, or pass another --clone dir`);
+    console.log(`clone: ${dest} present at ${ref} — reusing`);
     return;
   }
   mkdirSync(dirname(dest), { recursive: true });
@@ -138,17 +144,19 @@ function cloneFull(url: string, dest: string, ref: string): void {
   });
 }
 
-/** A pack as stored. LGWIN 24 is the largest window a browser decodes; the
- *  bundles repeat each other far beyond the default 4 MB one. */
-function compressPack(
+/** A bundle as stored. LGWIN 24 is the largest window a browser decodes; the
+ *  biggest bundles (~20 MB of near-identical symbols) repeat far beyond the
+ *  default 4 MB one. */
+function storedBundle(
   raw: Uint8Array,
-  a: Pick<Args, "compress" | "quality">,
+  compress: "br" | "none",
+  quality: number,
 ): { bytes: Uint8Array; encoding: "br" | null } {
-  if (a.compress === "none") return { bytes: raw, encoding: null };
+  if (compress === "none") return { bytes: raw, encoding: null };
   return {
     bytes: brotliCompressSync(raw, {
       params: {
-        [zlibConstants.BROTLI_PARAM_QUALITY]: a.quality,
+        [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
         [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
         [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
       },
@@ -165,19 +173,28 @@ async function main(): Promise<void> {
   const indexKey = `${base}/fp-index.json`;
   const sizesKey = `${base}/sizes.json`;
 
+  // A local layout is read through a plain static server: raw unless asked.
+  const compress = a.compress ?? (store.kind === "local" ? "none" : "br");
+
   // Skip-if-exists: the snapshot is immutable + content-pinned by the tag.
-  // A tag published before fp-index.json / sizes.json existed drops into a
-  // TOP-UP run: recompute + put just the missing derived files (pure local
-  // work; no bundle/manifest puts).
+  // manifest.json goes up last, so a tag that has one is complete. Only a
+  // schema 1 tag published before fp-index.json / sizes.json existed drops into
+  // a TOP-UP run: recompute + put just the missing derived files (pure local
+  // work; no bundle/manifest puts), with that tag's ids and its raw bundles.
   const top = a.force ? null : (store.getJSON(topKey) as { schema?: number } | null);
   const published = !!top;
-  // A top-up prices the ids the tag's manifest.json lists.
   const legacyIds = published && (top?.schema ?? 1) < CDN_LIBS_SCHEMA;
-  const haveIndex = published && !!store.getJSON(indexKey);
-  const haveSizes = published && !!store.getJSON(sizesKey);
+  const haveIndex = published && (!legacyIds || !!store.getJSON(indexKey));
+  const haveSizes = published && (!legacyIds || !!store.getJSON(sizesKey));
   if (published && haveIndex && haveSizes) {
     console.log(`publish-libs: ${topKey} already published — skipping (use --force)`);
     return;
+  }
+  if (a.force && store.kind !== "local") {
+    console.warn(
+      "publish-libs: --force rewrites a tag in place. Browsers that already fetched it " +
+        "keep the old bytes; publish changed bytes under a new tag.",
+    );
   }
 
   console.log(
@@ -206,14 +223,13 @@ async function main(): Promise<void> {
   const topLibs: Array<{ id: string; name: string; kind: string; itemCount: number }> = [];
   const fpIndexLibs: Record<string, Array<[string, number]>> = {};
   const sizesLibs: Record<string, number> = {};
-  // A fresh publish keeps every bundle until its kind's pack is built (~500 MB).
-  const packLibs: Record<CdnLibKind, SnapshotLib[]> = { symbol: [], footprint: [] };
+  const totals = { raw: 0, stored: 0 };
   let totalItems = 0;
   for (const extracted of libs) {
-    const { lib, kind, items } = extracted;
+    const { kind, items } = extracted;
     if (kind === "footprint" && !haveIndex) {
-      // Keyed by the library's name: the editor reads these as nicknames.
-      fpIndexLibs[lib] = items.map((it) => [it.name, countUniquePads(it.body)]);
+      const [key, rows] = fpIndexEntry(extracted, countUniquePads, legacyIds);
+      fpIndexLibs[key] = rows;
     }
     // bundles/manifests already live under a published tag; a sizes top-up
     // still re-encodes each bundle LOCALLY (deterministic from the same tag's
@@ -221,56 +237,42 @@ async function main(): Promise<void> {
     if (published && haveSizes) continue;
 
     const snap = snapshotLib(extracted, sha256hex, legacyIds);
-    sizesLibs[snap.id] = snap.bundle.byteLength;
-    if (published) continue;
+    if (published) {
+      // A schema 1 tag stores its bundles raw: this is the stored size.
+      sizesLibs[snap.id] = snap.bundle.byteLength;
+      continue;
+    }
 
+    const stored = storedBundle(snap.bundle, compress, a.quality);
+    // The size of the very bytes put: what a browser downloads.
+    sizesLibs[snap.id] = stored.bytes.byteLength;
+    totals.raw += snap.bundle.byteLength;
+    totals.stored += stored.bytes.byteLength;
     putJSON(store, `${base}/${snap.id}/manifest`, snap.manifest, IMMUTABLE);
-    store.put(`${base}/${snap.id}/bundle`, snap.bundle, {
+    store.put(`${base}/${snap.id}/bundle`, stored.bytes, {
       contentType: "application/octet-stream",
-      contentEncoding: null,
+      contentEncoding: stored.encoding,
       cacheControl: IMMUTABLE,
     });
     topLibs.push({ id: snap.id, name: snap.name, kind, itemCount: snap.itemCount });
-    packLibs[kind].push(snap);
     totalItems += items.length;
   }
 
-  if (!published) {
-    // The packs go up before manifest.json, the key that makes the tag visible.
-    const packs: CdnPacksFile["packs"] = {};
-    for (const kind of CDN_LIB_KINDS) {
-      if (packLibs[kind].length === 0) continue;
-      const raw = encodeCdnPack(packLibs[kind], a.libTag!);
-      const { bytes, encoding } = compressPack(raw, a);
-      store.put(`${base}/${cdnPackFile(kind)}`, bytes, {
-        contentType: "application/octet-stream",
-        contentEncoding: encoding,
-        cacheControl: IMMUTABLE,
-      });
-      packs[kind] = {
-        file: cdnPackFile(kind),
-        bytes: bytes.byteLength,
-        rawBytes: raw.byteLength,
-        libs: packLibs[kind].length,
-      };
-      console.log(
-        `publish-libs: ${kind} pack: ${packLibs[kind].length} libs, ` +
-          `${(raw.byteLength / 1e6).toFixed(1)} MB → ${(bytes.byteLength / 1e6).toFixed(1)} MB` +
-          (encoding ? ` (${encoding} q${a.quality})` : " (raw)"),
-      );
-      packLibs[kind] = [];
-    }
-    const packsFile: CdnPacksFile = { schema: CDN_PACK_SCHEMA, tag: a.libTag!, packs };
-    putJSON(store, `${base}/pack.json`, packsFile, IMMUTABLE);
-
-    topLibs.sort((x, y) => x.id.localeCompare(y.id));
-    putJSON(store, topKey, { schema: CDN_LIBS_SCHEMA, tag: a.libTag, libs: topLibs }, IMMUTABLE);
-  }
   if (!haveIndex) {
     putJSON(store, indexKey, { schema: 1, tag: a.libTag, libs: fpIndexLibs }, IMMUTABLE);
   }
   if (!haveSizes) {
     putJSON(store, sizesKey, { schema: 1, tag: a.libTag, libs: sizesLibs }, IMMUTABLE);
+  }
+  if (!published) {
+    // LAST: the key that makes the tag visible to clients, and to the next run.
+    topLibs.sort((x, y) => x.id.localeCompare(y.id));
+    putJSON(store, topKey, { schema: CDN_LIBS_SCHEMA, tag: a.libTag, libs: topLibs }, IMMUTABLE);
+    console.log(
+      `publish-libs: bundles ${(totals.raw / 1e6).toFixed(1)} MB → ` +
+        `${(totals.stored / 1e6).toFixed(1)} MB stored` +
+        (compress === "br" ? ` (br q${a.quality})` : " (raw)"),
+    );
   }
 
   const fpIndexCount = Object.values(fpIndexLibs).reduce((n, v) => n + v.length, 0);

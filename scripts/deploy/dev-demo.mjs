@@ -117,7 +117,7 @@ const HELP = `dev-demo.mjs — run the standalone locally in demo mode (R2-only 
   --models-tag <tag>   enable lazy 3D models from the CDN snapshot at this tag
   --models-local <dir> serve a local publish-models layout (--driver local --compress none)
                        same-origin instead of the CDN (requires --models-tag)
-  --libs-local <dir>   serve a local publish-libs layout (--driver local --compress none) same-origin
+  --libs-local <dir>   serve a local publish-libs layout (--driver local) same-origin
                        instead of the CDN (uses --lib-tag as the snapshot tag)
   --port <n>           dev server port
 
