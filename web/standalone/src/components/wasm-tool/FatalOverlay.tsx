@@ -1,4 +1,5 @@
 import { Button } from "@pcbjam/ui";
+import { CRASH_REPORT_HINT } from "@/lib/diagnostics/report-copy";
 import { openReportProblem } from "@/lib/diagnostics/report-problem-events";
 // Extracted from WasmTool.tsx (2026-08-25 split) — behavior unchanged.
 
@@ -25,8 +26,7 @@ export function FatalOverlay({ message }: { message: string }) {
         {message}
       </p>
       <p className="max-w-md px-6 text-center font-mono text-xs text-blue-200/60">
-        The console below records what was loading when this happened.
-        &quot;Report this problem&quot; sends it to us with a screenshot.
+        {`The console below records what was loading when this happened. ${CRASH_REPORT_HINT}`}
       </p>
       <div className="flex gap-2">
         <Button

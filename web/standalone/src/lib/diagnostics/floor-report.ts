@@ -7,8 +7,15 @@ import {
   CONSENT_LABEL,
   DESCRIPTION_LABEL,
   DESCRIPTION_PLACEHOLDER,
+  DETAILS_LABEL,
+  REPORT_CAN_SEND,
+  REPORT_CHANNELS,
   reportSummaryLines,
+  SAVED_MESSAGE,
+  SAVED_NEXT,
   screenshotLine,
+  SEND_LABEL,
+  SENDING_LABEL,
   sentMessage,
 } from "./report-copy";
 import { crashFrame } from "@/wasm/fatal-screen";
@@ -104,7 +111,7 @@ export async function openFloorReport(host: HTMLElement, floor: HTMLElement, onC
   }
 
   const details = el("details", MUTED);
-  details.append(el("summary", "cursor:pointer;", "What we send"));
+  details.append(el("summary", "cursor:pointer;", DETAILS_LABEL));
   const list = el("ul", "margin:4px 0 0 18px;padding:0;");
   for (const line of [...reportSummaryLines(project), ...(shot ? [screenshotLine(shot.bytes)] : [])]) {
     list.append(el("li", "", line));
@@ -119,7 +126,7 @@ export async function openFloorReport(host: HTMLElement, floor: HTMLElement, onC
   download.setAttribute("data-testid", "fatal-report-download");
   download.style.display = "none";
   const cancel = el("button", BUTTON, "Cancel");
-  const send = el("button", PRIMARY, "Send report");
+  const send = el("button", PRIMARY, SEND_LABEL);
   send.setAttribute("data-testid", "fatal-report-send");
   buttons.append(download, cancel, send);
   form.append(details, status, buttons);
@@ -145,7 +152,7 @@ export async function openFloorReport(host: HTMLElement, floor: HTMLElement, onC
     setEnabled(cancel, false);
     text.disabled = true;
     status.style.color = "#dbeafe";
-    status.textContent = "Sending...";
+    status.textContent = SENDING_LABEL;
     try {
       lastBody = await buildProblemReport({
         description: text.value,
@@ -153,9 +160,26 @@ export async function openFloorReport(host: HTMLElement, floor: HTMLElement, onC
         project,
         screenshot: includeShot?.checked && shot ? { mime: shot.mime, base64: shot.base64 } : null,
       });
+      const done = el("div", "display:flex;flex-direction:column;gap:6px;font-size:12px;text-align:center;");
+      if (!REPORT_CAN_SEND) {
+        // No backend (the demo): the report goes out as a file, with where to take it.
+        downloadProblemReport(lastBody);
+        releaseScreenshot(shot);
+        const saved = el("div", "", SAVED_MESSAGE);
+        saved.setAttribute("data-testid", "fatal-report-saved");
+        done.append(saved, el("div", MUTED, SAVED_NEXT));
+        for (const channel of REPORT_CHANNELS) {
+          const link = el("a", "color:#fff;text-decoration:underline;", channel.label);
+          link.href = channel.url;
+          link.target = "_blank";
+          link.rel = "noreferrer";
+          done.append(link);
+        }
+        form.replaceChildren(done);
+        return;
+      }
       const result = await createProblemReport(lastBody);
       releaseScreenshot(shot);
-      const done = el("div", "display:flex;flex-direction:column;gap:6px;font-size:12px;text-align:center;");
       const sent = el("div", "", sentMessage(result.shortId));
       sent.setAttribute("data-testid", "fatal-report-sent");
       done.append(sent);

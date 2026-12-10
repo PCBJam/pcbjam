@@ -15,6 +15,7 @@ import { Download } from "lucide-react";
 import {
   API_BASE_URL,
   APP_URL,
+  HAS_BACKEND,
   commentAuthor,
   currentScope,
   libsSourceConfig,
@@ -1377,7 +1378,8 @@ export function WasmTool({
         // the pre-auth slug fallback stays). A boot payload already carries
         // the /api/me shape — seeding it makes this a resolved no-op flight.
         if (boot?.me) seedSessionIdentity(boot.me);
-        const identityReady = loadSessionIdentity(API_BASE_URL);
+        // No backend (the demo): nobody to ask, the session stays anonymous.
+        const identityReady = HAS_BACKEND ? loadSessionIdentity(API_BASE_URL) : Promise.resolve(null);
         // Resolve the per-tool asset base at runtime (CDN manifest → versioned
         // folder, or the flat local /wasm in dev). See wasm/wasm-assets.ts.
         const meta = await resolveWasmMeta(tool, assetBaseUrl);
@@ -1405,7 +1407,9 @@ export function WasmTool({
         // The scope SLUG: the lib routes are addressed by slug, like every other lib call here.
         setActiveEditor({ source, tool, scope: currentScope(), projectId });
         // libs 0031: KiCad's read-only banner and save gate ask the page (copy to a team library).
-        removePartCopyBridge = installPartCopyBridge({ libScoped });
+        // Without a backend there is no team library to copy into: no bridge, and KiCad
+        // shows its own read-only notice.
+        if (HAS_BACKEND) removePartCopyBridge = installPartCopyBridge({ libScoped });
         if (import.meta.env.DEV) (window as unknown as { __pcbjamSavePart?: typeof savePartAndPlace }).__pcbjamSavePart = savePartAndPlace;
         // Download-consent gate (standalone-load-ux 0001): before pulling the
         // (large) cold wasm + lib bundles, say how many MB and wait for the OK.
@@ -1648,10 +1652,11 @@ export function WasmTool({
           readOnly,
           // Team library fonts (fonts 0002): their list, read alongside boot. Viewers get
           // public libraries' fonts only and read them through the item route.
-          libFontsUrl: slug
+          libFontsUrl: slug && HAS_BACKEND
             ? `${API_BASE_URL}/api/scopes/${encodeURIComponent(currentScope())}/projects/${encodeURIComponent(slug)}/fonts`
             : null,
-          libFontsItemBase: slug && readOnly ? `${API_BASE_URL}/api/scopes/${encodeURIComponent(currentScope())}/libs` : null,
+          libFontsItemBase:
+            slug && readOnly && HAS_BACKEND ? `${API_BASE_URL}/api/scopes/${encodeURIComponent(currentScope())}/libs` : null,
         });
         // Identity must be settled before the doc session / presence binds
         // below — effectively instant, it raced the multi-second wasm boot.

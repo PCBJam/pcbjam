@@ -27,10 +27,12 @@ function parseArgs(argv) {
     cdn: "https://cdn.pcbjam.com",
     repo: "https://github.com/PCBJam/pcbjam",
     libTag: null,
-    // Marketing site the version badge links to; the in-editor waitlist form
-    // cross-posts to <landing>/api/waitlist unless --waitlist overrides it.
+    // Marketing site: the version badge and the privacy link point here.
     landing: "https://pcbjam.com",
-    waitlist: null,
+    // The hosted product the demo's "Open PCBJam" links go to.
+    product: "https://app.pcbjam.com",
+    // The demo's public address: its canonical link and the URL of its link preview.
+    siteUrl: "https://demo.pcbjam.com/",
     // Plausible pa-*.js script URL. Off unless given (or VITE_PLAUSIBLE_SRC
     // is already in the environment, which passes straight through).
     plausible: null,
@@ -59,7 +61,8 @@ function parseArgs(argv) {
       // (the viewer renders bare boards, exactly as before the feature).
       case "--models-tag": a.modelsTag = next(); break;
       case "--landing": a.landing = next(); break;
-      case "--waitlist": a.waitlist = next(); break;
+      case "--product": a.product = next(); break;
+      case "--site-url": a.siteUrl = next(); break;
       case "--plausible": a.plausible = next(); break;
       case "--errors-dsn": a.errorsDsn = next(); break;
       case "--errors-env": a.errorsEnv = next(); break;
@@ -71,16 +74,8 @@ function parseArgs(argv) {
   a.cdn = a.cdn.replace(/\/+$/, "");
   a.repo = a.repo.replace(/\/+$/, "");
   a.landing = a.landing.replace(/\/+$/, "");
+  a.product = a.product.replace(/\/+$/, "");
   if (a.brandBase) a.brandBase = a.brandBase.replace(/\/+$/, "");
-  // The cross-origin demo POSTs the waitlist to the marketing site's endpoint (a
-  // Cloudflare Pages Function). Always target the canonical www host: a CORS
-  // preflight cannot follow a redirect, so aiming at a host that might ever
-  // redirect is a latent breakage. Derive from --landing for custom/staging
-  // hosts, but pin the production apex to www. (The landing/version-badge link
-  // stays on the apex.)
-  const waitlistHost =
-    a.landing === "https://pcbjam.com" ? "https://www.pcbjam.com" : a.landing;
-  a.waitlist = a.waitlist || `${waitlistHost}/api/waitlist`;
   return a;
 }
 
@@ -110,6 +105,10 @@ function main() {
     // Versioned CDN: each tool resolves to wasm/<tool>/<ver>/ via this manifest.
     VITE_WASM_ROOT: `${a.cdn}/wasm`,
     VITE_WASM_MANIFEST: `manifest-${a.tag}.json`,
+    // No backend at all: the app asks nothing of an API (HAS_BACKEND in
+    // web/standalone/src/lib/config.ts). Without this the calls go to the dev
+    // default, the visitor's own localhost.
+    VITE_BACKEND: "none",
     // Read-only example gallery, saves download to local.
     VITE_PROJECT_SOURCE: "static",
     VITE_PROJECT_MANIFEST_URL: `${a.cdn}/content/${a.tag}/manifest.json`,
@@ -137,9 +136,17 @@ function main() {
     VITE_APP_TAG: a.tag,
     VITE_GIT_SHA: gitSha(repoRoot),
     VITE_REPO_URL: a.repo,
-    // Version-badge "pcbjam.com" link + the in-editor waitlist form's POST target.
+    // Version-badge "pcbjam.com" link and the privacy link.
     VITE_LANDING_URL: a.landing,
-    VITE_WAITLIST_URL: a.waitlist,
+    // "Open PCBJam": the hosted product, for someone who wants an account.
+    VITE_PRODUCT_URL: a.product,
+    // The demo's tab title and link preview (web/standalone/src/lib/page-head.ts).
+    // index.html itself is neutral: the backed editor ships the same file.
+    VITE_PAGE_TITLE: "PCBJam demo - KiCad in your browser",
+    VITE_PAGE_DESCRIPTION:
+      "KiCad in your browser, no account needed. Open the example board or your own KiCad " +
+      "project folder, edit it and download the result. No install, and your files stay in your browser.",
+    VITE_PAGE_URL: a.siteUrl,
     // Plausible analytics: explicit --plausible wins, else any env-provided value.
     ...(a.plausible ? { VITE_PLAUSIBLE_SRC: a.plausible } : {}),
     // Error tracking. The env tag rides along only when a DSN is given.
@@ -156,7 +163,9 @@ function main() {
   console.log(`  VITE_APP_TAG=${env.VITE_APP_TAG} VITE_GIT_SHA=${env.VITE_GIT_SHA || "(none)"}`);
   console.log(`  VITE_LIBS_SOURCE=${env.VITE_LIBS_SOURCE}${env.VITE_LIBS_MANIFEST_URL ? ` (${env.VITE_LIBS_MANIFEST_URL})` : ""}`);
   console.log(`  VITE_MODELS_MANIFEST_URL=${env.VITE_MODELS_MANIFEST_URL ?? "(unset — 3D models off)"}`);
-  console.log(`  VITE_LANDING_URL=${env.VITE_LANDING_URL} VITE_WAITLIST_URL=${env.VITE_WAITLIST_URL}`);
+  console.log(`  VITE_BACKEND=${env.VITE_BACKEND}`);
+  console.log(`  VITE_LANDING_URL=${env.VITE_LANDING_URL} VITE_PRODUCT_URL=${env.VITE_PRODUCT_URL}`);
+  console.log(`  VITE_PAGE_URL=${env.VITE_PAGE_URL} VITE_PAGE_TITLE=${env.VITE_PAGE_TITLE}`);
   console.log(`  VITE_PLAUSIBLE_SRC=${env.VITE_PLAUSIBLE_SRC || "(off)"}`);
   console.log(`  VITE_ERRORS_DSN=${env.VITE_ERRORS_DSN ? `(set, env=${env.VITE_ERRORS_ENV})` : "(off)"}`);
   console.log(`  VITE_BRAND_BASE=${env.VITE_BRAND_BASE || "(unset - neutral look)"}`);

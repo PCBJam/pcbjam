@@ -40,6 +40,40 @@ export function withExtension(tool: Tool, name: string): string {
  * FileExists()); the first in-editor save then writes the full document.
  * `version` must track projectFileSchemaVersion (kicad common/project/project_file.cpp).
  */
+/**
+ * Why a "New file" name cannot be used, or null when it can. A name may hold
+ * folders ("power/supply"), but every part must be a real name. "./main",
+ * "/main" and "a//b" are other spellings of a path the project may already
+ * hold: the page address and the editor's file system fold them onto it, so
+ * `newFilePaths` would call them new and the editor would then open the
+ * existing file. "../main" would leave the project.
+ */
+export function newFileNameError(fileName: string): string | null {
+  const bad = fileName.split("/").some((part) => part === "" || part === "." || part === "..");
+  return bad ? 'Use a plain name such as "main", or "folder/main" for a file in a folder.' : null;
+}
+
+/**
+ * What a "New file" named `fileName` means for a project that already holds
+ * `existingPaths`:
+ *  - `exists`: the project has a file of that name. The caller must refuse:
+ *    writing the template would replace that file with a blank one.
+ *  - `proPath`: the `<stem>.kicad_pro` to create beside a new board or
+ *    schematic (a project root, project-sync 0001), or null when the file is
+ *    not one or the project already has that `.kicad_pro`. An existing one
+ *    holds the project's settings and is never rewritten.
+ */
+export function newFilePaths(
+  fileName: string,
+  existingPaths: readonly string[],
+): { exists: boolean; proPath: string | null } {
+  const proName = fileName.replace(/\.kicad_(pcb|sch)$/, ".kicad_pro");
+  return {
+    exists: existingPaths.includes(fileName),
+    proPath: proName !== fileName && !existingPaths.includes(proName) ? proName : null,
+  };
+}
+
 export function defaultKicadPro(fileName: string): string {
   return `${JSON.stringify(
     { meta: { filename: fileName, version: 3 } },

@@ -11,6 +11,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   API_BASE_URL,
   currentScope,
+  HAS_BACKEND,
   libsSourceConfig,
   PROJECT_SOURCE_KIND,
 } from "./config";
@@ -285,6 +286,9 @@ export async function reportDrift(
   slug: string,
   body: DriftReportBody,
 ): Promise<void> {
+  // No backend (the demo): nobody collects drift reports. The check itself
+  // still runs, it also keeps the collab document's format current.
+  if (!HAS_BACKEND) return;
   await client.reportDrift({
     params: { scope: currentScope(), project: slug },
     body,
@@ -297,6 +301,7 @@ export async function reportDrift(
  * a keepalive `fetch` is the fallback when the beacon is rejected (too large).
  */
 export function reportDriftBeacon(slug: string, body: DriftReportBody): void {
+  if (!HAS_BACKEND) return;
   const url = `${API_BASE_URL}/api/scopes/${encodeURIComponent(currentScope())}/projects/${encodeURIComponent(slug)}/drift`;
   const blob = new Blob([JSON.stringify(body)], { type: "application/json" });
   try {

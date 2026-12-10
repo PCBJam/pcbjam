@@ -7,6 +7,7 @@ import { FolderOpen, Library, Loader2, Package } from "lucide-react";
 import { useLibs } from "@/lib/api";
 import {
   LOCAL_PROJECTS_ENABLED,
+  PRODUCT_URL,
   PROJECT_SOURCE_KIND,
   currentScope,
 } from "@/lib/config";
@@ -16,10 +17,10 @@ import { downloadBytes } from "@/lib/download";
 import { importFileList, importFsaFolder } from "@/lib/import-folder";
 import { localProjectStore } from "@/lib/project-source";
 import { isDocumentTool } from "@/lib/new-file";
-import { Button, Input, Badge, Tip } from "@pcbjam/ui";
+import { Button, Input, Tip } from "@pcbjam/ui";
 import { ToolGrid } from "@/components/ToolGrid";
 import { ProjectsSection } from "@/components/ProjectsSection";
-import { WaitlistForm } from "@/components/WaitlistForm";
+import { OpenProductCard } from "@/components/OpenProductCard";
 import { NewFileDialog } from "@/components/NewFileDialog";
 import { SAVE_COMMITTED, type SaveBytes } from "@/wasm/save-flow";
 import { LocalProjectView, type LocalFile } from "@/components/LocalProjectView";
@@ -240,14 +241,20 @@ export function HomePage() {
     <div className="container max-w-3xl py-10">
       <h1 className="flex items-center gap-2.5 text-2xl font-semibold tracking-tight">
         PCBJam
-        <Badge tone="warning" shape="pill">
-          Early-access alpha
-        </Badge>
-        <ThemeToggle className="ml-auto" />
+        <span className="ml-auto flex items-center gap-2">
+          {PRODUCT_URL && (
+            <Button asChild variant="outline" size="sm">
+              <a href={PRODUCT_URL} data-testid="open-product-header-link">
+                Open PCBJam
+              </a>
+            </Button>
+          )}
+          <ThemeToggle />
+        </span>
       </h1>
       <p className="mb-8 text-sm text-muted-foreground">
         {staticMode
-          ? "Edit KiCad files in your browser - open an example below or your own local folder. Nothing is uploaded; Save downloads to your machine."
+          ? "KiCad in your browser, no account needed. Open an example below or your own project folder. Your files stay in this browser, and you can download them as a .zip at any time."
           : "Open KiCad files in the browser - from a backend, or straight from a local folder."}
       </p>
 
@@ -308,8 +315,8 @@ export function HomePage() {
               a per-row source chip) --- */}
       <ProjectsSection />
 
-      {/* --- Waitlist signup (sits between projects and tools) --- */}
-      <WaitlistForm />
+      {/* --- The way into the hosted product (a no-backend build only) --- */}
+      <OpenProductCard />
 
       {/* --- Tools (KiCad-style launcher for the standalone tools) --- */}
       <section className="mb-10">

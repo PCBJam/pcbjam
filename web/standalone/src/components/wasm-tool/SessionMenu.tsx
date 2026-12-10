@@ -17,8 +17,9 @@ import {
   Play,
   RefreshCw,
   Square,
-  Sun, MessageSquare, Eye, ArrowRightLeft, Smartphone, Type, Magnet, LayoutGrid, Check, Pin, PinOff, Volume2, VolumeX, SquareTerminal } from "lucide-react";
+  Sun, MessageSquare, Eye, ArrowRightLeft, Smartphone, Type, Magnet, LayoutGrid, Check, Pin, PinOff, Volume2, VolumeX, SquareTerminal, ExternalLink } from "lucide-react";
 import type { Tool } from "@pcbjam/shared";
+import { PRODUCT_URL } from "@/lib/config";
 import { setTheme } from "@/lib/theme";
 import type { SourceDescriptor } from "@/lib/project-source-shared";
 import type { PresencePeer } from "@/wasm/collab/presence";
@@ -654,6 +655,7 @@ export function SessionMenu({
 
       <OverlayMenuSection label="Help">
         <ReportProblemRow />
+        {PRODUCT_URL && <OpenProductRow url={PRODUCT_URL} />}
       </OverlayMenuSection>
     </OverlayMenu>
   );
@@ -826,6 +828,25 @@ function ReportProblemRow() {
       >
         <LifeBuoy size={14} className="shrink-0 text-neutral-400 dark:text-white/50" />
         <span>Report a problem</span>
+      </Button>
+    </Tip>
+  );
+}
+
+/**
+ * A no-backend build (the demo) links to the hosted product: projects there are
+ * saved online and shared. In a new tab, so the open editor and its unsaved
+ * work stay where they are.
+ */
+function OpenProductRow({ url }: { url: string }) {
+  const closeMenu = useCloseOverlayMenu();
+  return (
+    <Tip content="PCBJam with an account: projects saved online, sharing and real-time collaboration">
+      <Button asChild variant="plain" size="row" className={overlayRowClass}>
+        <a href={url} target="_blank" rel="noreferrer" data-testid="open-product-row" onClick={closeMenu}>
+          <ExternalLink size={14} className="shrink-0 text-neutral-400 dark:text-white/50" />
+          <span>Open PCBJam</span>
+        </a>
       </Button>
     </Tip>
   );

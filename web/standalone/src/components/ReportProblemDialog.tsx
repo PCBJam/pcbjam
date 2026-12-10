@@ -21,8 +21,15 @@ import {
   CONSENT_LABEL,
   DESCRIPTION_LABEL,
   DESCRIPTION_PLACEHOLDER,
+  DETAILS_LABEL,
+  REPORT_CAN_SEND,
+  REPORT_CHANNELS,
+  REPORT_INTRO,
   reportSummaryLines,
+  SAVED_MESSAGE,
+  SAVED_NEXT,
   screenshotLine,
+  SEND_LABEL,
   sentMessage,
 } from "@/lib/diagnostics/report-copy";
 import { REPORT_PROBLEM_EVENT, setReportProblemContext } from "@/lib/diagnostics/report-problem-events";
@@ -34,7 +41,8 @@ import { captureScreenshot, releaseScreenshot, type CapturedScreenshot } from "@
  * problem, then opens the dialog: the user's own words, the screenshot to
  * keep or drop, and (for backend projects they can edit) consent for the team
  * to open and edit the project. Logs and system details are gathered at send
- * time, so they include everything up to the click.
+ * time, so they include everything up to the click. A build with no backend
+ * saves the report as a file (see report-copy.ts).
  */
 
 function nextFrame(): Promise<void> {
@@ -114,7 +122,7 @@ function ReportProblemDialog({
   const [includeShot, setIncludeShot] = React.useState(shot !== null);
   const [consent, setConsent] = React.useState(false);
   const [showDetails, setShowDetails] = React.useState(false);
-  const [phase, setPhase] = React.useState<"edit" | "sending" | "sent" | "failed">("edit");
+  const [phase, setPhase] = React.useState<"edit" | "sending" | "sent" | "saved" | "failed">("edit");
   const [error, setError] = React.useState<string | null>(null);
   const [result, setResult] = React.useState<ProblemReportCreated | null>(null);
   const lastBody = React.useRef<ProblemReportBody | null>(null);
@@ -134,6 +142,11 @@ function ReportProblemDialog({
         screenshot: includeShot && shot ? { mime: shot.mime, base64: shot.base64 } : null,
       });
       lastBody.current = body;
+      if (!REPORT_CAN_SEND) {
+        downloadProblemReport(body);
+        setPhase("saved");
+        return;
+      }
       setResult(await createProblemReport(body));
       setPhase("sent");
     } catch (err) {
@@ -152,10 +165,7 @@ function ReportProblemDialog({
       <DialogContent data-testid="report-problem-dialog" className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Report a problem</DialogTitle>
-          <DialogDescription>
-            Tell us what went wrong in your own words. We attach logs and system details so we can
-            reproduce it.
-          </DialogDescription>
+          <DialogDescription>{REPORT_INTRO}</DialogDescription>
         </DialogHeader>
 
         {phase === "sent" && result ? (
@@ -168,6 +178,20 @@ function ReportProblemDialog({
             ) : (
               askedConsent && <p className="text-muted-foreground">{CONSENT_IGNORED}</p>
             )}
+          </div>
+        ) : phase === "saved" ? (
+          <div className="space-y-2 text-sm">
+            <p data-testid="report-problem-saved">{SAVED_MESSAGE}</p>
+            <p className="text-muted-foreground">{SAVED_NEXT}</p>
+            <ul className="ml-5 list-disc space-y-0.5">
+              {REPORT_CHANNELS.map((channel) => (
+                <li key={channel.url}>
+                  <a href={channel.url} target="_blank" rel="noreferrer" className="underline">
+                    {channel.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
           </div>
         ) : (
           <div className="space-y-4">
@@ -240,7 +264,7 @@ function ReportProblemDialog({
                 onClick={() => setShowDetails((v) => !v)}
               >
                 {showDetails ? <ChevronDown /> : <ChevronRight />}
-                What we send
+                {DETAILS_LABEL}
               </Button>
               {showDetails && (
                 <ul className="ml-5 mt-1 list-disc space-y-0.5" data-testid="report-problem-details">
@@ -261,7 +285,7 @@ function ReportProblemDialog({
         )}
 
         <DialogFooter>
-          {phase === "sent" ? (
+          {phase === "sent" || phase === "saved" ? (
             <Button onClick={onClose}>Close</Button>
           ) : (
             <>
@@ -283,7 +307,7 @@ function ReportProblemDialog({
                 onClick={() => void send()}
               >
                 {phase === "sending" && <Loader2 className="animate-spin" />}
-                {phase === "failed" ? "Try again" : "Send report"}
+                {phase === "failed" ? "Try again" : SEND_LABEL}
               </Button>
             </>
           )}

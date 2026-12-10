@@ -9,6 +9,10 @@ interface ImportMetaEnv {
    */
   readonly VITE_PLUGIN_POC?: string;
   readonly VITE_API_BASE_URL?: string;
+  /** "none" for a build with no backend at all (the demo). See HAS_BACKEND in lib/config.ts. */
+  readonly VITE_BACKEND?: string;
+  /** The hosted product a no-backend build links to ("Open PCBJam"), e.g. https://app.pcbjam.com. */
+  readonly VITE_PRODUCT_URL?: string;
   /** The public docs root, default https://app.pcbjam.com/docs. */
   readonly VITE_DOCS_URL?: string;
   /** WASM asset root, no trailing slash. Dev: "/wasm". Prod CDN: e.g. "https://cdn.pcbjam.com/wasm". */

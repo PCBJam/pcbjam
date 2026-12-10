@@ -1,13 +1,14 @@
 import type { Collaborator } from "@pcbjam/shared";
 import { client } from "./contract-client";
-import { currentScope } from "./config";
+import { currentScope, HAS_BACKEND } from "./config";
 
 /**
  * Mention-autocomplete roster (comments-ux 0001 E): the scope's collaborators
  * from the backend's display-only `listCollaborators` route — fetched lazily
  * on the first `@` keystroke, cached for the session. Backends without a
- * members model (example/demo/static/@local) 404 or reject → null, and the
- * caller falls back to presence peers ∪ existing comment authors.
+ * members model (example/static/@local) 404 or reject → null, and the
+ * caller falls back to presence peers ∪ existing comment authors. A build with
+ * no backend (the demo) is not asked at all.
  */
 
 let inflight: Promise<Collaborator[] | null> | null = null;
@@ -21,6 +22,7 @@ let resolved: Collaborator[] | null = null;
  * is members-only.
  */
 export function collaborators(project?: string): Promise<Collaborator[] | null> {
+  if (!HAS_BACKEND) return Promise.resolve(null);
   const key = project ?? "";
   if (!inflight || inflightKey !== key) {
     inflightKey = key;

@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 import { buildPluginRuntime, WORKER_CSP } from '@pcbjam/plugin-platform/build.mjs';
 import { brandHtml } from "./src/lib/brand-html";
+import { pageHead } from "./src/lib/page-head";
 import { sitesFromSegment, workerCsp } from '@pcbjam/plugin-platform/network-contract.mjs';
 
 /**
@@ -220,7 +221,15 @@ function brand(): Plugin {
     transformIndexHtml: {
       order: "post",
       handler: (html, ctx) => {
-        if (ctx.path === "/index.html") return brandHtml(html, process.env.VITE_BRAND_BASE);
+        if (ctx.path === "/index.html") {
+          // The build's own title, description and address first (src/lib/page-head.ts), then the brand.
+          const named = pageHead(html, {
+            title: process.env.VITE_PAGE_TITLE,
+            description: process.env.VITE_PAGE_DESCRIPTION,
+            url: process.env.VITE_PAGE_URL,
+          });
+          return brandHtml(named, process.env.VITE_BRAND_BASE);
+        }
         if (ctx.path === "/recover.html") return brandHtml(html, process.env.VITE_BRAND_BASE, "airlock");
         return html;
       },

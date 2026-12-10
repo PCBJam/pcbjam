@@ -13,6 +13,8 @@ import { useLocalProjects } from "@/lib/api";
 import {
   defaultFileName,
   defaultKicadPro,
+  newFileNameError,
+  newFilePaths,
   newFileTemplate,
   withExtension,
 } from "@/lib/new-file";
@@ -82,13 +84,29 @@ export function NewFileDialog({
       return;
     }
     const finalName = withExtension(tool, trimmed);
-    if (project && project.existingPaths.includes(finalName)) {
-      setError(`"${finalName}" already exists in this project.`);
+    const nameError = newFileNameError(finalName);
+    if (nameError) {
+      setError(nameError);
       return;
     }
     setBusy(true);
     setError(null);
     try {
+      // What the target project already holds. A project page passes its own
+      // list; the home page picks a browser-local project by name, so its list
+      // is read here. Without it a file of the same name would be replaced by
+      // the blank template, and the project's `.kicad_pro` by the default one.
+      let existingPaths: readonly string[] = project?.existingPaths ?? [];
+      if (homeMode && target !== NEW) {
+        if (!store) throw new Error("local project store unavailable");
+        existingPaths = (await store.getProject(target)).files.map((f) => f.path);
+      }
+      const { exists, proPath } = newFilePaths(finalName, existingPaths);
+      if (exists) {
+        setBusy(false);
+        setError(`"${finalName}" already exists in this project.`);
+        return;
+      }
       const bytes = new TextEncoder().encode(
         newFileTemplate(tool, crypto.randomUUID()),
       );
@@ -96,14 +114,10 @@ export function NewFileDialog({
       // A board/schematic is a project root: create its `<stem>.kicad_pro`
       // sibling with it (project-sync 0001) so KiCad opens a real project and
       // project-scoped settings (netclasses, ERC/DRC exclusions) can persist.
-      const proName = finalName.replace(/\.kicad_(pcb|sch)$/, ".kicad_pro");
-      if (
-        proName !== finalName &&
-        !(project?.existingPaths ?? []).includes(proName)
-      ) {
+      if (proPath) {
         files.push({
-          path: proName,
-          bytes: new TextEncoder().encode(defaultKicadPro(proName)),
+          path: proPath,
+          bytes: new TextEncoder().encode(defaultKicadPro(proPath)),
         });
       }
       let slug: string;

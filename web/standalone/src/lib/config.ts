@@ -1,6 +1,19 @@
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ?? "http://localhost:3050";
 
+/**
+ * Whether this build has a backend at API_BASE_URL. Every build has one except
+ * the demo (scripts/deploy/build-demo.mjs sets VITE_BACKEND=none): a static
+ * site whose projects come from a CDN gallery and the browser's own storage.
+ * Code that calls the backend outside the project source checks this first.
+ * Without the check the request goes to API_BASE_URL's dev default, which in a
+ * visitor's browser is their own machine.
+ *
+ * A setting of its own, not "VITE_API_BASE_URL is unset": a plain dev checkout
+ * leaves that unset too and relies on the localhost default.
+ */
+export const HAS_BACKEND = import.meta.env.VITE_BACKEND !== "none";
+
 // The public PCBJam docs (no trailing slash): the plugin developer guide lives
 // under /plugins/. Self-hosted builds link to the public site by default.
 export const PLUGIN_DOCS_URL =
@@ -66,16 +79,13 @@ export const APP_URL =
   (import.meta.env.VITE_APP_URL || "").replace(/\/+$/, "") || null;
 
 /**
- * Where the in-editor waitlist form POSTs. The demo is a fully static deploy with
- * no backend, so it cross-posts to the landing site's serverless endpoint (which
- * sends CORS for this origin). Same JSON contract as site/src/pages/api/waitlist.ts.
- * Targets the canonical www host. The apex now serves the same Pages project
- * rather than redirecting, so either would work — but keep www: it is the
- * canonical host, and a CORS preflight cannot follow a redirect, so pointing at
- * a host that might ever redirect is a latent breakage.
+ * The hosted product a no-backend build sends its visitors to (the "Open
+ * PCBJam" links), no trailing slash, e.g. "https://app.pcbjam.com". Unset ⇒ no
+ * such link is shown. Not APP_URL: setting that one hands the home page and the
+ * project overview to the management app, and the demo keeps both.
  */
-export const WAITLIST_URL =
-  import.meta.env.VITE_WAITLIST_URL || "https://www.pcbjam.com/api/waitlist";
+export const PRODUCT_URL =
+  (import.meta.env.VITE_PRODUCT_URL || "").replace(/\/+$/, "") || null;
 
 /**
  * Plausible analytics (privacy-friendly, cookieless). Off unless a script URL is

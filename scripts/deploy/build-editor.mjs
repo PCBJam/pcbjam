@@ -116,6 +116,16 @@ async function main() {
 
   const env = {
     ...process.env,
+    // Demo-only switches (build-demo.mjs), emptied here: a value left in the
+    // shell, the CI environment or a local .env file must not turn the editor
+    // into a no-backend build (VITE_BACKEND=none stops the status client, the
+    // sign-in lookup, part copy, team fonts and report sending), add the
+    // demo's "Open PCBJam" link, or give it the demo's page head.
+    VITE_BACKEND: "",
+    VITE_PRODUCT_URL: "",
+    VITE_PAGE_TITLE: "",
+    VITE_PAGE_DESCRIPTION: "",
+    VITE_PAGE_URL: "",
     // Versioned CDN WASM — identical mechanism to the demo build.
     VITE_WASM_ROOT: `${a.cdn}/wasm`,
     VITE_WASM_MANIFEST: `manifest-${a.tag}.json`,

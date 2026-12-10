@@ -193,6 +193,9 @@ function main() {
   delete env.VITE_YJS_TOKEN;
   env.VITE_DOC_SOURCE = "api";
   env.VITE_LOCAL_PROJECTS = "idb";
+  // As build-demo.mjs: the app asks nothing of an API, and links to the hosted product.
+  env.VITE_BACKEND = "none";
+  env.VITE_PRODUCT_URL = env.VITE_PRODUCT_URL || "https://app.pcbjam.com";
 
   // --- Never report errors from a local demo run, even if the developer has a
   //     production DSN sitting in their environment.

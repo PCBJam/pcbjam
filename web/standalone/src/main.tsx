@@ -10,6 +10,7 @@ import { initTheme } from "./lib/theme";
 import { installFatalScreenListeners } from "./wasm/fatal-screen";
 import { installConsoleBuffer } from "./lib/diagnostics/console-buffer";
 import { startSiteStatus } from "./lib/site-status";
+import { HAS_BACKEND } from "./lib/config";
 import "./index.css";
 
 // Console + uncaught-error capture for "Report a problem" (problem-reports
@@ -30,8 +31,9 @@ installFatalScreenListeners();
 
 // pcbjam-private admin 0009: stamp every API request and sync socket with this
 // build, and follow the maintenance window / minimum build. Before anything
-// fetches (the wasm boot does).
-startSiteStatus();
+// fetches (the wasm boot does). A build with no backend has no status to
+// follow: its view stays "ok" and nothing is asked.
+if (HAS_BACKEND) startSiteStatus();
 
 // Privacy-friendly analytics (Plausible), only when VITE_PLAUSIBLE_SRC is set.
 initAnalytics();

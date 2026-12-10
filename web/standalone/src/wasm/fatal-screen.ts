@@ -72,8 +72,15 @@ function buildDom(): void {
     "font-size:12px;color:#dbeafe;max-width:640px;text-align:center;white-space:pre-wrap;";
 
   const hint = doc.createElement("div");
+  // Same words as CRASH_REPORT_HINT (lib/diagnostics/report-copy.ts). Read from
+  // the build setting itself, not imported: this module must load with nothing
+  // that can fail. Only a build with no backend (the demo) saves a file.
+  const sends = import.meta.env.VITE_BACKEND !== "none";
   hint.textContent =
-    'The console below records what was loading when this happened. "Report this problem" sends it to us with a screenshot.';
+    "The console below records what was loading when this happened. " +
+    (sends
+      ? '"Report this problem" sends it to us with a screenshot.'
+      : '"Report this problem" saves it as a file, with a screenshot, for you to pass on.');
   hint.style.cssText = "font-size:11px;color:#bfdbfe99;max-width:520px;text-align:center;";
 
   const buttonStyle =

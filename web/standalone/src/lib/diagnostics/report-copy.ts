@@ -1,3 +1,4 @@
+import { HAS_BACKEND, REPO_URL } from "@/lib/config";
 import { collectLogs, jsonBytes, type ReportProjectInfo } from "./collect";
 
 /**
@@ -5,6 +6,41 @@ import { collectLogs, jsonBytes, type ReportProjectInfo } from "./collect";
  * (components/ReportProblemDialog.tsx) and the DOM crash floor's form
  * (floor-report.ts), so the two always promise the same thing.
  */
+
+/**
+ * A build with no backend (the demo) has nowhere to send a report. Its form
+ * saves the same report as a file and names the two public places a bug report
+ * goes (CONTRIBUTING.md): the words below follow that.
+ */
+export const REPORT_CAN_SEND = HAS_BACKEND;
+
+export const REPORT_INTRO = REPORT_CAN_SEND
+  ? "Tell us what went wrong in your own words. We attach logs and system details so we can reproduce it."
+  : "Tell us what went wrong in your own words. This demo has no server to send a report to, so the report " +
+    "is saved as a file, with logs and system details, for you to pass on.";
+
+export const DETAILS_LABEL = REPORT_CAN_SEND ? "What we send" : "What the file holds";
+export const SEND_LABEL = REPORT_CAN_SEND ? "Send report" : "Download report";
+export const SENDING_LABEL = REPORT_CAN_SEND ? "Sending..." : "Preparing the report...";
+
+/**
+ * The line under a crash screen's message (the React overlay and the DOM crash
+ * floor, wasm/fatal-screen.ts, which keeps its own copy to stay free of imports).
+ */
+export const CRASH_REPORT_HINT = REPORT_CAN_SEND
+  ? '"Report this problem" sends it to us with a screenshot.'
+  : '"Report this problem" saves it as a file, with a screenshot, for you to pass on.';
+
+// The page only starts the download: it cannot see whether the file was kept.
+export const SAVED_MESSAGE = "Your browser is downloading the report as a .json file.";
+export const SAVED_NEXT =
+  "Attach it to a GitHub issue or post it in #bug-reports on our Discord. Both are public: " +
+  "the file names your project's files and can hold a screenshot, so check it first. " +
+  "A security problem does not belong in either: email hello@pcbjam.com.";
+export const REPORT_CHANNELS: readonly { label: string; url: string }[] = [
+  { label: "Open a GitHub issue", url: `${REPO_URL}/issues/new` },
+  { label: "PCBJam on Discord", url: "https://discord.gg/ybhqJxjR3E" },
+];
 
 export const DESCRIPTION_LABEL = "What went wrong?";
 export const DESCRIPTION_PLACEHOLDER = "What were you doing, what did you expect, and what happened instead?";
