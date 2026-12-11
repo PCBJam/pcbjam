@@ -4320,6 +4320,7 @@ EMSCRIPTEN_BINDINGS(eeschema) {
     function("kicadSymbolPartOpen", &pcbjam_part_agent::symbolOpen);
     function("kicadSymbolPartCheck", &pcbjam_part_agent::symbolCheck);
     function("kicadSymbolPartShow", &pcbjam_part_agent::symbolShow);
+    function("kicadSymbolPartSave", &pcbjam_part_agent::symbolSave);
     // Live simulation: the hierarchy's symbols, fields and pin nets (tool-unique name,
     // merged-image safe).
     function("kicadSimSymbols", &schSimSymbols);

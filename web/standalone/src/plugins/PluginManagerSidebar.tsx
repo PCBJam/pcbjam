@@ -8,7 +8,7 @@ import { getLocalSelection, subscribeLocalSelection } from '@/wasm/collab/local-
 import { inspectorSnapshot, type InspectorSnapshot } from './board-inspector-projection';
 import { placementModule, validatePlacement, placeClipboard } from './placement';
 import { applyEdit, editError, editModule, editSize, validateEdit } from './edits';
-import { applyPart, checkPart, partError, partModule, readPart, showPart } from './part-edits';
+import { applyPart, checkPart, partError, partModule, readPart, savePart, showPart } from './part-edits';
 import { showPluginActivity } from '@/wasm/collab/presence';
 import { EDIT_LIMITS } from '@pcbjam/plugin-platform/api';
 import { selectModule, selectItems } from './selection';
@@ -280,6 +280,11 @@ export function PluginSidebar({ doc, tool, readOnly, fileName, project, projectF
           part: {
             read: kind => { const mod = partModule(); return mod ? readPart(mod, kind) : { open: false }; },
             check: kind => { const mod = partModule(); return mod ? checkPart(mod, kind) : { open: false }; },
+            save: async (kind, signal) => {
+              const mod = partModule();
+              if (!mod) throw partError('NO_EDITOR');
+              return savePart(mod, kind, signal);
+            },
             show: async (request, signal) => {
               const mod = partModule();
               if (!mod) throw partError('NO_EDITOR');

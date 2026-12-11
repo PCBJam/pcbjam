@@ -18,6 +18,9 @@ export interface PartModule {
   kicadSymbolPartShow?(json: string): string;
   kicadFootprintPartCheck?(): string;
   kicadFootprintPartShow?(json: string): string;
+  /** The editor's own Save on the open part: absent on an engine built before it. */
+  kicadSymbolPartSave?(): string;
+  kicadFootprintPartSave?(): string;
   kicadPluginEditStatus(operation: number): string;
   kicadCancelPluginEdit?(operation: number): boolean;
 }
@@ -87,6 +90,26 @@ export async function showPart(mod: PartModule, request: { kind: PartKind; pins?
       mod.kicadCancelPluginEdit?.(id);
       signal.throwIfAborted();
     }
+  }
+  throw partError('STILL_RUNNING');
+}
+
+/** Saves the part on screen as the editor's own Save does; answers whether anything is still unsaved (a dialog the person closed). */
+export async function savePart(mod: PartModule, kind: PartKind, signal: AbortSignal): Promise<{ status: 'saved'; modified: boolean }> {
+  signal.throwIfAborted();
+  const save = kind === 'footprint' ? mod.kicadFootprintPartSave : mod.kicadSymbolPartSave;
+  if (!save) throw partError('NO_EDITOR');
+  const started = JSON.parse(save.call(mod));
+  if (!started.ok || !Number.isSafeInteger(started.operation) || started.operation <= 0) throw partError(started.code ?? 'INVALID');
+  const id: number = started.operation;
+  // A save can stop at a dialog of KiCad's (a new part's library): it is waited for, not timed out early.
+  for (let i = 0; i < 4800; i++) {
+    const result = JSON.parse(mod.kicadPluginEditStatus(id));
+    if (result.status === 'applied') return { status: 'saved', modified: result.modified === true };
+    if (result.status === 'error') throw partError(result.code);
+    if (result.status !== 'queued') throw partError('FAILED');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    signal.throwIfAborted();
   }
   throw partError('STILL_RUNNING');
 }

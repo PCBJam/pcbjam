@@ -644,6 +644,62 @@ inline std::string footprintShow( std::string aJson )
     return json{ { "ok", true }, { "operation", operation } }.dump();
 }
 
+/**
+ * Save the part on screen, as the editor's own Save does (File > Save, the toolbar's button): for the
+ * page's Save button beside an applied change, and for a Cmd/Ctrl+S pressed while the keyboard is in the
+ * page's panel and not in the editor. Polled like the apply; answers whether anything is still unsaved.
+ */
+inline std::string footprintSave()
+{
+    using namespace pcbjam_part_copy;
+    using nlohmann::json;
+
+    if( PCBJAM_READ_ONLY::IsReadOnly() )
+        return refusal( "READ_ONLY" ).dump();
+
+    if( pcbjam_open::busy() )
+        return refusal( "BUSY" ).dump();
+
+    auto* fr = footprintEditor();
+
+    if( !fr || !( shownFootprint( fr ) ) )
+        return refusal( "NO_EDITOR" ).dump();
+
+    const int operation = pcbjam_plugin_edit::begin();
+
+    if( !operation )
+        return refusal( "EDIT_PENDING" ).dump();
+
+    pcbjam_collab::runOnCoroutine( fr,
+            [operation]()
+            {
+                if( !pcbjam_plugin_edit::start( operation ) )
+                    return;
+
+                json result = pcbjam_plugin_edit::error( "NO_EDITOR" );
+
+                try
+                {
+                    auto* frame = footprintEditor();
+
+                    if( frame && frame->GetToolManager() )
+                    {
+                        frame->GetToolManager()->RunAction( ACTIONS::save );
+                        result = json{ { "status", "applied" }, { "added", 0 }, { "changed", 0 },
+                                       { "removed", 0 }, { "modified", frame->IsContentModified() } };
+                    }
+                }
+                catch( ... )
+                {
+                    result = pcbjam_plugin_edit::error( "FAILED" );
+                }
+
+                pcbjam_plugin_edit::finish( operation, result );
+            } );
+
+    return json{ { "ok", true }, { "operation", operation } }.dump();
+}
+
 } // namespace pcbjam_part_agent_fp
 
 #endif // __EMSCRIPTEN__

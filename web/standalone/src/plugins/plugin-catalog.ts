@@ -131,6 +131,7 @@ export interface PackageHost {
       part?: {
         read(kind: 'symbol' | 'footprint'): unknown;
         check?(kind: 'symbol' | 'footprint'): unknown;
+    save?(kind: 'symbol' | 'footprint', signal: AbortSignal): Promise<unknown>;
         show?(request: { kind: 'symbol' | 'footprint'; pins?: string[]; pads?: string[]; uuids?: string[] }, signal: AbortSignal): Promise<unknown>;
         apply(request: { kind: 'symbol' | 'footprint'; label: string; body: string; rev: string }, signal: AbortSignal): Promise<unknown>;
       };
