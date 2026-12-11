@@ -990,17 +990,37 @@ static std::string kicadViewerLayoutState()
     return out.dump();
 }
 
+/// The frame that makes room for the page's docked panels: the PCB or the schematic editor, and
+/// the symbol or the footprint editor when it is the page's own window (a library's editor, a
+/// project's part editor). They lay their panes out with the same pane manager, so a docked
+/// panel sits under their toolbars as it does in the other two.
+static wxFrame* dockRoomFrame()
+{
+    KIWAY_PLAYER* frame =
+            wxTheApp ? dynamic_cast<KIWAY_PLAYER*>( wxTheApp->GetTopWindow() ) : nullptr;
+
+    if( !frame )
+        return nullptr;
+
+    if( frame->IsType( FRAME_PCB_EDITOR ) || frame->IsType( FRAME_SCH )
+            || frame->IsType( FRAME_SCH_SYMBOL_EDITOR ) || frame->IsType( FRAME_FOOTPRINT_EDITOR ) )
+    {
+        return frame;
+    }
+
+    return nullptr;
+}
+
 /// Room for the page's docked panels (dock_room.h): the widths of the left and the right
-/// side in px. Only the frames that get a viewer layout get it (the PCB and the schematic
-/// editor); any other frame answers { ok: false } and the page narrows the frame instead.
+/// side in px. Any other frame answers { ok: false } and the page narrows the frame instead.
 static std::string kicadSetDockRoom( int aLeft, int aRight )
 {
-    return pcbjam_dock_room::set( viewerLayoutFrame(), aLeft, aRight );
+    return pcbjam_dock_room::set( dockRoomFrame(), aLeft, aRight );
 }
 
 static std::string kicadDockRoomState()
 {
-    return pcbjam_dock_room::describe( viewerLayoutFrame() );
+    return pcbjam_dock_room::describe( dockRoomFrame() );
 }
 
 /// Test only: a pane of KiCad's docked left outside everything, in a dock of a given width
