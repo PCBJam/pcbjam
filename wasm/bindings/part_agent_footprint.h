@@ -50,6 +50,15 @@
 #include <project_pcb.h>
 #include <tool/tool_manager.h>
 #include <tools/pcb_selection_tool.h>
+#include <array>
+#include <cmath>
+#include <base_units.h>
+#include <pcb_draw_panel_gal.h>
+#include <preview_items/ruler_item.h>
+#include <preview_items/two_point_geom_manager.h>
+#include <view/view.h>
+#include <widgets/properties_panel.h>
+#include <wx/propgrid/propgrid.h>
 #include <view/view.h>
 
 #include "collab_common.h"
@@ -537,6 +546,80 @@ inline std::string footprintCheck()
  * them: for pointing at what a message is about. Changes nothing of the footprint.
  * {pads: ["1", "7"], uuids: ["…"]}. Polled like the apply.
  */
+/**
+ * A measuring ruler the show call draws (the editor's own ruler, added to the view as the Measure tool adds
+ * its own), with the two points it is drawn between. The rulers stay until the next show call.
+ */
+struct ShownRulerPoints
+{
+    KIGFX::PREVIEW::TWO_POINT_GEOMETRY_MANAGER m_points;
+};
+
+class SHOWN_RULER : private ShownRulerPoints, public KIGFX::PREVIEW::RULER_ITEM
+{
+public:
+    SHOWN_RULER( const VECTOR2I& aFrom, const VECTOR2I& aTo, EDA_UNITS aUnits ) :
+            KIGFX::PREVIEW::RULER_ITEM( m_points, pcbIUScale, aUnits, false, false )
+    {
+        m_points.SetOrigin( aFrom );
+        m_points.SetEnd( aTo );
+    }
+};
+
+/** The rulers on screen, and the editor and view they were added to. */
+struct ShownRulers
+{
+    std::vector<SHOWN_RULER*> m_items;
+    FOOTPRINT_EDIT_FRAME*     m_frame = nullptr;
+    KIGFX::VIEW*              m_view = nullptr;
+};
+
+inline ShownRulers& shownRulers()
+{
+    static ShownRulers rulers;
+    return rulers;
+}
+
+/**
+ * Takes the rulers off the view. Only the view they were added to is touched: when that editor is gone
+ * (its view with it) the items are left as they are, since an item frees itself through its view.
+ */
+inline void clearShownRulers( FOOTPRINT_EDIT_FRAME* aFrame )
+{
+    ShownRulers& shown = shownRulers();
+    KIGFX::VIEW* view = aFrame && aFrame->GetCanvas() ? aFrame->GetCanvas()->GetView() : nullptr;
+
+    if( aFrame && aFrame == shown.m_frame && view && view == shown.m_view )
+    {
+        for( SHOWN_RULER* item : shown.m_items )
+        {
+            view->Remove( item );
+            delete item;
+        }
+    }
+
+    shown.m_items.clear();
+    shown.m_frame = nullptr;
+    shown.m_view = nullptr;
+}
+
+/** Selects the row of the properties panel with this label (the selection's "Size X"), when the panel shows one. */
+inline void selectShownProperty( const std::string& aLabel )
+{
+    FOOTPRINT_EDIT_FRAME* frame = pcbjam_part_copy::footprintEditor();
+    PROPERTIES_PANEL*     panel = frame ? frame->GetPropertiesPanel() : nullptr;
+    wxPropertyGrid*       grid = panel && panel->IsShownOnScreen() ? panel->GetPropertyGrid() : nullptr;
+
+    if( !grid )
+        return;
+
+    if( wxPGProperty* row = grid->GetPropertyByLabel( wxString::FromUTF8( aLabel ) ) )
+    {
+        grid->SelectProperty( row, false );
+        grid->EnsureVisible( row );
+    }
+}
+
 inline std::string footprintShow( std::string aJson )
 {
     using namespace pcbjam_part_copy;
@@ -569,7 +652,36 @@ inline std::string footprintShow( std::string aJson )
         }
     }
 
-    if( pads.empty() && uuids.empty() )
+    // A row of the properties panel to select with the items ("Size X"), and rulers to draw: each from one
+    // point to another, in mm from the footprint's origin. Rulers alone are a show too, and `clear` (nothing
+    // else) takes the last ones away.
+    const std::string property = req.value( "property", json( "" ) ).is_string() ? req.value( "property", "" ) : "";
+    const json        rulerList = req.value( "rulers", json::array() );
+    const bool        clear = req.value( "clear", json( false ) ) == json( true );
+    std::vector<std::array<double, 4>> rulers;
+
+    if( property.size() > 60 || !rulerList.is_array() || rulerList.size() > 8 )
+        return refusal( "INVALID" ).dump();
+
+    for( const json& r : rulerList )
+    {
+        if( !r.is_array() || r.size() != 4 )
+            return refusal( "INVALID" ).dump();
+
+        std::array<double, 4> at{};
+
+        for( int i = 0; i < 4; i++ )
+        {
+            if( !r[i].is_number() || std::abs( r[i].get<double>() ) > 2000.0 )
+                return refusal( "INVALID" ).dump();
+
+            at[i] = r[i].get<double>();
+        }
+
+        rulers.push_back( at );
+    }
+
+    if( pads.empty() && uuids.empty() && rulers.empty() && !clear )
         return refusal( "INVALID" ).dump();
 
     if( pcbjam_open::busy() )
@@ -586,7 +698,7 @@ inline std::string footprintShow( std::string aJson )
         return refusal( "EDIT_PENDING" ).dump();
 
     pcbjam_collab::runOnCoroutine( fr,
-            [pads, uuids, operation]()
+            [pads, uuids, property, rulers, clear, operation]()
             {
                 if( !pcbjam_plugin_edit::start( operation ) )
                     return;
@@ -621,14 +733,50 @@ inline std::string footprintShow( std::string aJson )
                         }
                     }
 
-                    if( !hits.empty() )
+                    KIGFX::VIEW* view = fp && sel && frame->GetCanvas() ? frame->GetCanvas()->GetView() : nullptr;
+
+                    if( view && ( !hits.empty() || !rulers.empty() || clear ) )
                     {
-                        tools->RunAction( ACTIONS::selectionClear );
+                        // The rulers of the show before this one go, whatever this one shows.
+                        clearShownRulers( frame );
 
-                        for( BOARD_ITEM* item : hits )
-                            sel->AddItemToSel( item );
+                        if( !hits.empty() )
+                        {
+                            tools->RunAction( ACTIONS::selectionClear );
 
-                        tools->RunAction( ACTIONS::zoomFitSelection );
+                            for( BOARD_ITEM* item : hits )
+                                sel->AddItemToSel( item );
+
+                            tools->RunAction( ACTIONS::zoomFitSelection );
+                        }
+
+                        const VECTOR2I origin = fp->GetPosition();
+
+                        for( const std::array<double, 4>& r : rulers )
+                        {
+                            SHOWN_RULER* ruler =
+                                    new SHOWN_RULER( origin + VECTOR2I( pcbIUScale.mmToIU( r[0] ), pcbIUScale.mmToIU( r[1] ) ),
+                                                     origin + VECTOR2I( pcbIUScale.mmToIU( r[2] ), pcbIUScale.mmToIU( r[3] ) ),
+                                                     frame->GetUserUnits() );
+
+                            view->Add( ruler );
+                            view->SetVisible( ruler, true );
+                            view->Update( ruler, KIGFX::GEOMETRY );
+                            shownRulers().m_items.push_back( ruler );
+                            shownRulers().m_frame = frame;
+                            shownRulers().m_view = view;
+                        }
+
+                        if( !property.empty() && !hits.empty() )
+                        {
+                            // The panel follows the selection; its row is selected now, and once more after the
+                            // selection's own events have run (they build the panel again).
+                            frame->UpdateProperties();
+                            selectShownProperty( property );
+                            frame->CallAfter( [property]() { selectShownProperty( property ); } );
+                        }
+
+                        frame->GetCanvas()->Refresh();
                         result = json{ { "status", "applied" }, { "added", 0 }, { "changed", 0 },
                                        { "removed", 0 }, { "shown", (int) hits.size() } };
                     }

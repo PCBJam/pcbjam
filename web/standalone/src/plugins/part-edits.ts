@@ -73,11 +73,11 @@ export function checkPart(mod: PartModule, kind: PartKind): Record<string, unkno
 }
 
 /** Selects pins (a symbol) or pads and items (a footprint) of the part on screen and zooms to them. Changes nothing. */
-export async function showPart(mod: PartModule, request: { kind: PartKind; pins?: string[]; pads?: string[]; uuids?: string[] }, signal: AbortSignal): Promise<{ status: 'shown'; shown: number }> {
+export async function showPart(mod: PartModule, request: { kind: PartKind; pins?: string[]; pads?: string[]; uuids?: string[]; property?: string; rulers?: Array<[number, number, number, number]>; clear?: boolean }, signal: AbortSignal): Promise<{ status: 'shown'; shown: number }> {
   signal.throwIfAborted();
   const show = request.kind === 'footprint' ? mod.kicadFootprintPartShow : mod.kicadSymbolPartShow;
   if (!show) throw partError('NO_EDITOR');
-  const started = JSON.parse(show.call(mod, JSON.stringify(request.kind === 'footprint' ? { pads: request.pads ?? [], uuids: request.uuids ?? [] } : { pins: request.pins ?? [] })));
+  const started = JSON.parse(show.call(mod, JSON.stringify(request.kind === 'footprint' ? { pads: request.pads ?? [], uuids: request.uuids ?? [], ...(request.property ? { property: request.property } : {}), ...(request.rulers?.length ? { rulers: request.rulers } : {}), ...(request.clear ? { clear: true } : {}) } : { pins: request.pins ?? [] })));
   if (!started.ok || !Number.isSafeInteger(started.operation) || started.operation <= 0) throw partError(started.code ?? 'INVALID');
   const id: number = started.operation;
   for (let i = 0; i < 400; i++) {

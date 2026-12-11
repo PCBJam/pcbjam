@@ -679,7 +679,11 @@ inline std::string symbolShow( std::string aJson )
                             }
                         }
 
-                        tools->RunAction( ACTIONS::zoomFitSelection );
+                        // Brought into view at the zoom the person has: a pin zoomed to fills the
+                        // screen with one letter, and the selection's highlight already says which.
+                        if( shown > 0 )
+                            frame->FocusOnLocation( sel->GetSelection().GetBoundingBox().Centre() );
+
                         result = json{ { "status", "applied" }, { "added", 0 }, { "changed", 0 },
                                        { "removed", 0 }, { "shown", shown } };
                     }
