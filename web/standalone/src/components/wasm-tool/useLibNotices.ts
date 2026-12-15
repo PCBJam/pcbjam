@@ -40,6 +40,16 @@ export interface LibSetNotice {
   mode: "load" | "reload";
 }
 
+/** The part open in this tab's symbol or footprint editor was changed in the library by someone else. */
+export interface OpenPartNotice {
+  kind: "symbol" | "footprint";
+  lib: string;
+  name: string;
+  /** This tab has unsaved changes to it: the latest cannot be loaded over them. */
+  modified: boolean;
+  message: string;
+}
+
 export interface LibLoadingState {
   kind: string;
   done: number;
@@ -76,6 +86,9 @@ export function useLibNotices(opts: {
     () => new Map(),
   );
   const [staleUpdating, setStaleUpdating] = React.useState(false);
+  // The part open in this tab's symbol or footprint editor changed in the library (another person, another
+  // tab, the AI on the server): stays until the latest is loaded or the notice is closed.
+  const [openPartNotice, setOpenPartNotice] = React.useState<OpenPartNotice | null>(null);
   const staleKey = (kind: string, lib: string) => `${kind}\u0000${lib}`;
   const noteStale = React.useCallback((kind: string, lib: string, names: string[]) => {
     if (names.length === 0) return;
@@ -207,6 +220,19 @@ export function useLibNotices(opts: {
     };
     const onItemUpdated = (e: Event) => {
       const d = (e as CustomEvent<LibItemUpdatedDetail>).detail;
+      if (d.open && (d.kind === "symbol" || d.kind === "footprint")) {
+        const label = d.kind === "footprint" ? "Footprint" : "Symbol";
+        setOpenPartNotice({
+          kind: d.kind,
+          lib: d.lib,
+          name: d.open.name,
+          modified: d.open.modified,
+          message: d.open.modified
+            ? `${label} "${d.open.name}" was changed in the library by someone else while you have unsaved changes to it. ` +
+              `Saving puts your version over theirs. To keep both, save yours under another name (Save As), then open "${d.open.name}" again.`
+            : `${label} "${d.open.name}" was changed in the library by someone else. This editor still shows the version it opened.`,
+        });
+      }
       // Only warn when the update touches something PLACED here — the library
       // tree already reflects updates to everything else. Both kinds have a
       // placed-usage bridge now (libs 0017 §2d added the footprint one).
@@ -364,6 +390,51 @@ export function useLibNotices(opts: {
   const dismissLibError = React.useCallback(() => setLibError(null), []);
   const dismissLibUpdate = React.useCallback(() => setLibUpdate(null), []);
   const dismissLibSetNotice = React.useCallback(() => setLibSetNotice(null), []);
+  const dismissOpenPartNotice = React.useCallback(() => setOpenPartNotice(null), []);
+  /** Opens the part again from the library, so the editor shows and saves over the latest version. */
+  const loadLatestOpenPart = React.useCallback(async () => {
+    const notice = openPartNotice;
+    if (!notice) return;
+    const mod = (window as { Module?: Record<string, unknown> }).Module;
+    const open = notice.kind === "footprint" ? mod?.kicadFootprintPartOpen : mod?.kicadSymbolPartOpen;
+    const status = mod?.kicadPluginEditStatus;
+    if (typeof open !== "function" || typeof status !== "function") {
+      setLibError(`This editor build can't load "${notice.name}" again by itself - open it again from the library tree.`);
+      setOpenPartNotice(null);
+      return;
+    }
+    try {
+      // The remote change only invalidated the library's caches: bring it back first.
+      if (typeof mod?.kicadLibsReload === "function") (mod.kicadLibsReload as (kind: string, lib: string) => void)(notice.kind, notice.lib);
+    } catch {
+      /* the open below loads it lazily */
+    }
+    let result: { ok?: boolean; operation?: number; code?: string; status?: string } = {};
+    try {
+      result = JSON.parse((open as (lib: string, name: string) => string).call(mod, notice.lib, notice.name)) as typeof result;
+      for (let i = 0; result.ok && i < 1200; i++) {
+        const now = JSON.parse((status as (id: number) => string).call(mod, result.operation!)) as { status?: string; code?: string };
+        if (now.status !== "queued") {
+          result = { ok: now.status === "applied", code: now.code };
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    } catch {
+      result = { ok: false };
+    }
+    if (result.ok) {
+      setOpenPartNotice(null);
+      return;
+    }
+    if (result.code === "MODIFIED") {
+      // Changed here since the notice came up: the latest is not loaded over it.
+      setOpenPartNotice({ ...notice, modified: true, message: `"${notice.name}" has unsaved changes here now, so the latest version was not loaded over them. Save yours under another name (Save As), then open "${notice.name}" again.` });
+      return;
+    }
+    setLibError(`Couldn't load the latest "${notice.name}" - open it again from the library tree.`);
+    setOpenPartNotice(null);
+  }, [openPartNotice]);
   const dismissDocReverted = React.useCallback(() => setDocReverted(null), []);
   const dismissEmbeddedTooLarge = React.useCallback(() => setEmbeddedTooLarge(null), []);
   const dismissCrossProbeNotice = React.useCallback(() => setCrossProbeNotice(null), []);
@@ -377,6 +448,9 @@ export function useLibNotices(opts: {
     libSetNotice,
     onLibSetClick,
     dismissLibSetNotice,
+    openPartNotice,
+    loadLatestOpenPart,
+    dismissOpenPartNotice,
     docReverted,
     dismissDocReverted,
     embeddedTooLarge,

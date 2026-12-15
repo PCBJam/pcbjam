@@ -3,7 +3,7 @@ import { Loader2 } from "lucide-react";
 import type { SaveBlock } from "@/wasm/save-flow";
 import { libSyncLabel } from "./DownloadConsent";
 import type { CrossProbeNotice } from "./cross-probe";
-import type { LibSetNotice } from "./useLibNotices";
+import type { LibSetNotice, OpenPartNotice } from "./useLibNotices";
 import type { SharedTabsNotice } from "@/recovery/useTabCensus";
 import { toast, type ExternalToast } from "@pcbjam/ui";
 import * as React from "react";
@@ -40,6 +40,9 @@ export function NoticeStack({
   libSetNotice,
   onLibSetClick,
   onDismissLibSet,
+  openPartNotice,
+  onLoadLatestOpenPart,
+  onDismissOpenPart,
   docReverted,
   onDismissDocReverted,
   embeddedTooLarge,
@@ -63,6 +66,9 @@ export function NoticeStack({
   libSetNotice: LibSetNotice | null;
   onLibSetClick: () => void;
   onDismissLibSet?: () => void;
+  openPartNotice?: OpenPartNotice | null;
+  onLoadLatestOpenPart?: () => void;
+  onDismissOpenPart?: () => void;
   docReverted: string | null;
   onDismissDocReverted: () => void;
   /** Embedded files past what a room holds were not saved or shared (fonts 0001). */
@@ -100,6 +106,29 @@ export function NoticeStack({
         },
       }),
     onDismissLibSet,
+  );
+  // The part open in this symbol or footprint editor changed in the library: stays until the latest is
+  // loaded or the notice is closed. With unsaved changes here there is nothing to load over them.
+  useNoticeToast(
+    "open-part",
+    openPartNotice ?? null,
+    (notice, o) =>
+      toast.warning(notice.message, {
+        ...o,
+        testId: "open-part-toast",
+        ...(notice.modified
+          ? {}
+          : {
+              action: {
+                label: "Load the latest",
+                onClick: (event: { preventDefault(): void }) => {
+                  event.preventDefault();
+                  onLoadLatestOpenPart?.();
+                },
+              },
+            }),
+      }),
+    onDismissOpenPart,
   );
   // Backend rolled this doc back to the last valid state (kicad-validity).
   useNoticeToast("doc-reverted", docReverted, (message, o) => toast.warning(message, { ...o, testId: "doc-reverted-toast" }), onDismissDocReverted);

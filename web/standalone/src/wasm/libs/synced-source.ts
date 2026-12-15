@@ -252,7 +252,21 @@ export function syncedLibsSource(
             }
           })
         : [];
-    const detail: LibItemUpdatedDetail = { lib: info.name, kind, names, usedNames };
+    // The part this tab's symbol or footprint editor has open: it keeps showing the version it loaded, and
+    // its Save would put that version over the new one, so the person is told (useLibNotices).
+    let open: LibItemUpdatedDetail["open"];
+    const partRead = kind === "footprint" ? mod?.kicadFootprintPartRead : mod?.kicadSymbolPartRead;
+    if (typeof partRead === "function") {
+      try {
+        const part = JSON.parse((partRead as () => string).call(mod)) as { open?: boolean; lib?: string; name?: string; modified?: boolean; fromBoard?: boolean; fromSchematic?: boolean };
+        if (part.open && part.lib === info.name && typeof part.name === "string" && names.includes(part.name) && !part.fromBoard && !part.fromSchematic) {
+          open = { name: part.name, modified: part.modified === true };
+        }
+      } catch {
+        /* no part editor in this tab */
+      }
+    }
+    const detail: LibItemUpdatedDetail = { lib: info.name, kind, names, usedNames, ...(open ? { open } : {}) };
     window.dispatchEvent(new CustomEvent(LIB_ITEM_UPDATED_EVENT, { detail }));
   }
 

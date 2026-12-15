@@ -304,6 +304,9 @@ export interface LibItemUpdatedDetail {
   names: string[];
   /** The subset placed in the open document (empty ⇒ informational only). */
   usedNames: string[];
+  /** The updated item this tab's symbol or footprint editor has open (a library part, not a copy from a
+   *  schematic or a board), and whether it has unsaved changes there. */
+  open?: { name: string; modified: boolean };
 }
 export interface LibSetChangedDetail {
   op: "add" | "remove" | "update";

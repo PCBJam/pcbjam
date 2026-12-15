@@ -3123,6 +3123,9 @@ export function WasmTool({
         libSetNotice={notices.libSetNotice}
         onLibSetClick={notices.onLibSetClick}
         onDismissLibSet={notices.dismissLibSetNotice}
+        openPartNotice={notices.openPartNotice}
+        onLoadLatestOpenPart={() => void notices.loadLatestOpenPart()}
+        onDismissOpenPart={notices.dismissOpenPartNotice}
         docReverted={notices.docReverted}
         onDismissDocReverted={notices.dismissDocReverted}
         embeddedTooLarge={notices.embeddedTooLarge}
