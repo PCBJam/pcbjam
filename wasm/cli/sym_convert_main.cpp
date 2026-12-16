@@ -106,6 +106,7 @@ int pcbToolsResaveBoard( const char* aInPath, const char* aOutPath, std::string&
 // Merged image only: .kicad_mod full parse (returns pad count or -1) and
 // resave (0/4/5) — kicad-validity 0001 S.
 int pcbToolsLintFootprint( const char* aInPath, std::string& aError );
+int pcbToolsCheckFootprint( const char* aInPath, std::string& aJson, std::string& aError );
 int pcbToolsResaveFootprint( const char* aInPath, const char* aOutPath, std::string& aError );
 #endif
 
@@ -124,6 +125,8 @@ int pcbToolsResaveFootprint( const char* aInPath, const char* aOutPath, std::str
 #include <sch_rule_area.h>
 #include <settings/color_settings.h>
 #include <widgets/report_severity.h>
+
+#include "../bindings/part_check_symbol.h"
 
 // ── minimal KiCad runtime for the schematic-load path ─────────────────────────
 // LoadSchematicFile needs a SCHEMATIC with a PROJECT (settings manager), and
@@ -1260,6 +1263,128 @@ int symConvertMain( int argc, char** argv )
         }
     }
 #endif
+
+    // KiCad's own check of one stored part (ai-chat 0037 step 6): Check Symbol for a symbol of a
+    // .kicad_sym, the Footprint Checker for a .kicad_mod. The answer is one JSON object, on stdout
+    // and in --answer's file: {"status":"done","kind","name","messages"} or {"status":"error","code","error"}.
+    if( argc >= 2 && std::strcmp( argv[1], "--check-part" ) == 0 )
+    {
+        wxDisableAsserts();
+
+        const char* answerPath = nullptr;
+        const char* symbolName = nullptr;
+        int         arg = 2;
+
+        while( arg < argc && std::strncmp( argv[arg], "--", 2 ) == 0 )
+        {
+            if( std::strcmp( argv[arg], "--answer" ) == 0 && arg + 1 < argc )
+                answerPath = argv[++arg];
+            else if( std::strcmp( argv[arg], "--symbol" ) == 0 && arg + 1 < argc )
+                symbolName = argv[++arg];
+            else
+                break;
+
+            arg++;
+        }
+
+        if( arg >= argc )
+        {
+            std::fprintf( stderr, "usage: kicad_tools --check-part [--symbol <name>] [--answer <out.json>] <part.kicad_sym|part.kicad_mod>\n" );
+            return 2;
+        }
+
+        wxFileName fn( wxString::FromUTF8( argv[arg] ) );
+        fn.MakeAbsolute();
+
+        std::string text, error;
+        const char* code = "FAILED";
+
+        if( fn.GetExt().Lower() == wxS( "kicad_mod" ) )
+        {
+#ifdef KICAD_TOOLS_COMBINED
+            pcbToolsCheckFootprint( argv[arg], text, error );
+#else
+            error = "footprints are checked by the merged kicad_tools image only";
+#endif
+        }
+        else
+        {
+            try
+            {
+                const SCH_IO_MGR::SCH_FILE_T type = SCH_IO_MGR::GuessPluginTypeFromLibPath( fn.GetFullPath() );
+
+                if( type == SCH_IO_MGR::SCH_FILE_UNKNOWN )
+                    THROW_IO_ERROR( wxS( "unrecognized symbol library format" ) );
+
+                IO_RELEASER<SCH_IO> pi( SCH_IO_MGR::FindPlugin( type ) );
+
+                // Owned by the plugin's cache (see lintSymbolLib).
+                std::vector<LIB_SYMBOL*> symbols;
+                pi->EnumerateSymbolLib( symbols, fn.GetFullPath() );
+
+                LIB_SYMBOL* found = nullptr;
+
+                for( LIB_SYMBOL* symbol : symbols )
+                {
+                    if( !symbolName ? !found : symbol->GetName() == wxString::FromUTF8( symbolName ) )
+                        found = symbol;
+                }
+
+                if( !found )
+                {
+                    code = "NOT_FOUND";
+                    error = "the library has no such symbol";
+                }
+                else
+                {
+                    UNITS_PROVIDER units( schIUScale, EDA_UNITS::MM );
+
+                    text = nlohmann::json{ { "status", "done" },
+                                           { "kind", "symbol" },
+                                           { "name", std::string( found->GetName().utf8_str() ) },
+                                           { "messages", pcbjam_part_check::symbolRows( found, &units ) } }
+                                   .dump();
+                }
+            }
+            catch( PARSE_ERROR& pe )
+            {
+                error = std::string( pe.ParseProblem().ToUTF8() );
+            }
+            catch( const IO_ERROR& ioe )
+            {
+                error = std::string( ioe.Problem().ToUTF8() );
+            }
+            catch( const std::exception& e )
+            {
+                error = e.what();
+            }
+            catch( ... )
+            {
+                error = "the check failed";
+            }
+        }
+
+        if( text.empty() )
+            text = nlohmann::json{ { "status", "error" }, { "code", code }, { "error", error } }.dump();
+
+        std::printf( "%s\n", text.c_str() );
+
+        if( answerPath )
+        {
+            if( FILE* out = std::fopen( answerPath, "w" ) )
+            {
+                std::fprintf( out, "%s\n", text.c_str() );
+                std::fclose( out );
+            }
+            else
+            {
+                return 5;
+            }
+        }
+
+        std::fflush( nullptr );
+        return 0;
+    }
 
     if( argc >= 2 && std::strcmp( argv[1], "--lint" ) == 0 )
     {

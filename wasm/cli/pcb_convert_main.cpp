@@ -150,6 +150,7 @@
 // The fabrication exporters, shared with the PCB editor's kicadFabExport. It brings
 // <exporters/export_d356.h>, which has no include guard upstream: include it only there.
 #include "../bindings/fab_export.h"
+#include "../bindings/part_check_footprint.h"
 
 /** Where --update-from-netlist staged its footprints (pcb_update_headless.cpp). */
 extern std::string g_pcbjamFootprintDir;
@@ -1213,6 +1214,59 @@ int pcbToolsLintFootprint( const char* aInPath, std::string& aError )
         aError = std::string( aInPath ) + ": error: " + e.what();
         return -1;
     }
+}
+
+
+// KiCad's Footprint Checker on one .kicad_mod, for --check-part (ai-chat 0037 step 6): the rows
+// the footprint editor's own check answers (bindings/part_check_footprint.h), with no editor.
+// Returns 0 with aJson = {"status":"done","kind":"footprint","name":…,"messages":[…]}, or -1
+// with aError filled.
+int pcbToolsCheckFootprint( const char* aInPath, std::string& aJson, std::string& aError )
+{
+    wxFileName fn( wxString::FromUTF8( aInPath ) );
+    fn.MakeAbsolute();
+
+    kiRuntime();
+
+    try
+    {
+        PCB_IO_KICAD_SEXPR         plugin;
+        wxString                   name;
+        std::unique_ptr<FOOTPRINT> fp( plugin.ImportFootprint( fn.GetFullPath(), name ) );
+
+        if( !fp )
+        {
+            aError = "not a footprint file";
+            return -1;
+        }
+
+        UNITS_PROVIDER units( pcbIUScale, EDA_UNITS::MM );
+
+        aJson = nlohmann::json{ { "status", "done" },
+                                { "kind", "footprint" },
+                                { "name", std::string( name.utf8_str() ) },
+                                { "messages", pcbjam_part_check::footprintRows( fp.get(), &units ) } }
+                        .dump();
+        return 0;
+    }
+    catch( PARSE_ERROR& pe )
+    {
+        aError = std::string( pe.ParseProblem().ToUTF8() );
+    }
+    catch( const IO_ERROR& ioe )
+    {
+        aError = std::string( ioe.Problem().ToUTF8() );
+    }
+    catch( const std::exception& e )
+    {
+        aError = e.what();
+    }
+    catch( ... )
+    {
+        aError = "the check failed";
+    }
+
+    return -1;
 }
 
 

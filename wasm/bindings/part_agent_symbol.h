@@ -58,14 +58,10 @@
 
 #include "collab_common.h"
 #include "open_gate.h"
+#include "part_check_symbol.h"
 #include "part_copy_common.h"
 #include "part_copy_symbol.h"
 #include "plugin_edits.h"
-
-// eeschema/symbol_checker.cpp: the check behind Inspect > Check Symbol. It has no header
-// (sch_inspection_tool.cpp declares it the same way).
-extern void CheckLibSymbol( LIB_SYMBOL* aSymbol, std::vector<wxString>& aMessages,
-                            int aGridForPins, UNITS_PROVIDER* aUnitsProvider );
 
 namespace pcbjam_part_agent {
 
@@ -525,30 +521,6 @@ inline std::string symbolOpen( std::string aLib, std::string aName )
     return json{ { "ok", true }, { "operation", operation } }.dump();
 }
 
-/** A checker message as plain text: its tags dropped, its few entities read. */
-inline std::string plainText( const wxString& aHtml )
-{
-    wxString out;
-    bool     tag = false;
-
-    for( wxUniChar c : aHtml )
-    {
-        if( c == '<' )
-            tag = true;
-        else if( c == '>' )
-            tag = false;
-        else if( !tag )
-            out += c;
-    }
-
-    out.Replace( wxS( "&nbsp;" ), wxS( " " ) );
-    out.Replace( wxS( "&lt;" ), wxS( "<" ) );
-    out.Replace( wxS( "&gt;" ), wxS( ">" ) );
-    out.Replace( wxS( "&amp;" ), wxS( "&" ) );
-    out.Trim( true ).Trim( false );
-    return pcbjam_part_copy::utf8( out );
-}
-
 /** KiCad's own check of the symbol on screen (Inspect > Check Symbol), on a 50 mil pin grid. */
 inline std::string symbolCheck()
 {
@@ -569,16 +541,7 @@ inline std::string symbolCheck()
 
     try
     {
-        std::vector<wxString> messages;
-        CheckLibSymbol( cur, messages, schIUScale.MilsToIU( 50 ), fr );
-
-        for( const wxString& message : messages )
-        {
-            const std::string text = plainText( message );
-
-            if( !text.empty() )
-                rows.push_back( text );
-        }
+        rows = pcbjam_part_check::symbolRows( cur, fr );
 
         return json{ { "ok", true },
                      { "open", true },

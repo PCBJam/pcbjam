@@ -64,6 +64,7 @@
 #include "collab_common.h"
 #include "open_gate.h"
 #include "part_copy_common.h"
+#include "part_check_footprint.h"
 #include "part_copy_footprint.h"
 #include "plugin_edits.h"
 
@@ -450,79 +451,11 @@ inline std::string footprintCheck()
     if( !fp )
         return json{ { "ok", true }, { "open", false } }.dump();
 
-    json rows = json::array();
-
-    auto row = [&]( int aCode, const wxString& aDetail, std::initializer_list<const BOARD_ITEM*> aItems )
-    {
-        json r = { { "error", std::string() } };
-
-        if( std::shared_ptr<DRC_ITEM> item = DRC_ITEM::Create( aCode ) )
-            r["error"] = utf8( item->GetErrorText( false ) );
-
-        if( !aDetail.IsEmpty() )
-            r["detail"] = utf8( aDetail );
-
-        json pads = json::array();
-
-        for( const BOARD_ITEM* item : aItems )
-        {
-            if( item && item->Type() == PCB_PAD_T )
-                pads.push_back( utf8( static_cast<const PAD*>( item )->GetNumber() ) );
-        }
-
-        if( !pads.empty() )
-            r["pads"] = pads;
-
-        rows.push_back( r );
-    };
+    json rows;
 
     try
     {
-        if( !fp->AllowMissingCourtyard() && fp->GetCourtyard( F_CrtYd ).OutlineCount() == 0
-                && fp->GetCourtyard( B_CrtYd ).OutlineCount() == 0 )
-        {
-            row( DRCE_MISSING_COURTYARD, wxEmptyString, {} );
-        }
-
-        fp->CheckFootprintAttributes(
-                [&]( const wxString& aMsg )
-                {
-                    row( DRCE_FOOTPRINT_TYPE_MISMATCH, aMsg, {} );
-                } );
-
-        fp->CheckPads( fr,
-                [&]( const PAD* aPad, int aErrorCode, const wxString& aMsg )
-                {
-                    row( aErrorCode, aMsg, { aPad } );
-                } );
-
-        fp->CheckShortingPads(
-                [&]( const PAD* aPadA, const PAD* aPadB, int aErrorCode, const VECTOR2I& )
-                {
-                    row( aErrorCode, wxEmptyString, { aPadA, aPadB } );
-                } );
-
-        if( fp->IsNetTie() )
-        {
-            fp->CheckNetTiePadGroups(
-                    [&]( const wxString& aMsg )
-                    {
-                        row( DRCE_FOOTPRINT, aMsg, {} );
-                    } );
-
-            fp->CheckNetTies(
-                    [&]( const BOARD_ITEM* aItemA, const BOARD_ITEM* aItemB, const BOARD_ITEM* aItemC,
-                         const VECTOR2I& )
-                    {
-                        row( DRCE_SHORTING_ITEMS, wxEmptyString, { aItemA, aItemB, aItemC } );
-                    } );
-        }
-
-        fp->CheckClippedSilk(
-                [&]( BOARD_ITEM* aItemA, BOARD_ITEM* aItemB, const VECTOR2I& )
-                {
-                    row( DRCE_SILK_MASK_CLEARANCE, wxEmptyString, { aItemA, aItemB } );
-                } );
+        rows = pcbjam_part_check::footprintRows( fp, fr );
     }
     catch( ... )
     {
