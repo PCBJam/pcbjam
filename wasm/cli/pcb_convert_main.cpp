@@ -39,7 +39,7 @@
  *             files; --minimal-header; --route-oval-holes oval holes as
  *             routed slots instead of the canned G85 slot.
  *
- *   plot:     pcb_convert --plot-board [--pdf] [--no-drawing-sheet] [--layers <a,b,...>]
+ *   plot:     pcb_convert --plot-board [--pdf] [--layers <a,b,...>]
  *                         <file.kicad_pcb> [<out>]
  *             Single SVG (default) or PDF document via PCB_PLOTTER; layers
  *             default to the board's enabled set, or a comma-separated list
@@ -148,7 +148,6 @@
 #include <widgets/report_severity.h>
 #include "pcb_routing_state.h"
 #include "pcb_fill_difference.h"
-#include "pcb_place_headless.h"
 
 // The fabrication exporters, shared with the PCB editor's kicadFabExport. It brings
 // <exporters/export_d356.h>, which has no include guard upstream: include it only there.
@@ -641,7 +640,7 @@ LSEQ parseLayerList( BOARD* aBrd, const char* aArg, std::string& aError )
 }
 
 
-int runPlotBoard( const char* aInPath, bool aPdf, bool aNoDrawingSheet, const char* aLayersArg, const char* aOutPath )
+int runPlotBoard( const char* aInPath, bool aPdf, const char* aLayersArg, const char* aOutPath )
 {
     wxFileName fn( wxString::FromUTF8( aInPath ) );
     fn.MakeAbsolute();
@@ -697,9 +696,6 @@ int runPlotBoard( const char* aInPath, bool aPdf, bool aNoDrawingSheet, const ch
         JOB_EXPORT_PCB_SVG svgJob;
         PCB_PLOTTER::PlotJobToPlotOpts( plotOpts, &svgJob, reporter );
     }
-
-    if( aNoDrawingSheet )
-        plotOpts.SetPlotFrameRef( false );
 
     trace( "runPlotBoard: PCB_PLOTTER::Plot" );
     PCB_PLOTTER plotter( brd, &reporter, plotOpts );
@@ -1450,8 +1446,6 @@ int pcbToolsResaveBoard( const char* aInPath, const char* aOutPath, std::string&
 // Under KICAD_TOOLS_COMBINED (the merged kicad_tools image) this TU compiles
 // as a library: the entry point keeps its name and kicad_tools_main.cpp
 // dispatches to it; the standalone pcb_convert build wraps it in main() below.
-#include "pcb_pns_headless.h"
-
 int pcbConvertMain( int argc, char** argv )
 {
     // Non-tty stderr is fully buffered under emscripten/musl; a CLI's stderr
@@ -1465,59 +1459,6 @@ int pcbConvertMain( int argc, char** argv )
     {
         std::fprintf( stderr, "pcb_convert: wxWidgets initialisation failed\n" );
         return 3;
-    }
-
-    if( argc >= 2 && std::strcmp( argv[1], "--place-footprints" ) == 0 )
-    {
-        if( argc != 5 )
-            return 2;
-        wxDisableAsserts();
-        BOARD* board = loadBoardHeadless( argv[2] );
-        const int rc = board ? PlaceHeadlessFootprints( *board, argv[3], argv[4] ) : 4;
-        std::fflush( nullptr );
-        std::_Exit( rc );
-    }
-
-    if( ( argc == 5 || argc == 6 )
-        && ( std::strcmp( argv[1], "--probe-diff-pair" ) == 0 || std::strcmp( argv[1], "--pns-pair" ) == 0 ) )
-    {
-        wxSetAssertHandler( nullptr );
-        BOARD* probe = loadBoardHeadless( argv[2] );
-        int result = probe ? headlessPairProbe( probe, argv[3], argv[4], argc == 6 ? argv[5] : nullptr ) : 4;
-        std::fflush( nullptr );
-        std::_Exit( result );
-    }
-    if( argc == 6 && std::strcmp( argv[1], "--pns-route" ) == 0 )
-    {
-        wxSetAssertHandler( nullptr );
-        BOARD* probe = loadBoardHeadless( argv[2] );
-        int result = probe ? headlessSingleRoute( probe, argv[3], argv[4], argv[5] ) : 4;
-        std::fflush( nullptr );
-        std::_Exit( result );
-    }
-    if( argc == 6 && std::strcmp( argv[1], "--pns-drag" ) == 0 )
-    {
-        wxSetAssertHandler( nullptr );
-        BOARD* probe = loadBoardHeadless( argv[2] );
-        int result = probe ? headlessDragItem( probe, argv[3], argv[4], argv[5] ) : 4;
-        std::fflush( nullptr );
-        std::_Exit( result );
-    }
-    if( ( argc == 4 || argc == 5 ) && std::strcmp( argv[1], "--pns-optimize" ) == 0 )
-    {
-        wxSetAssertHandler( nullptr );
-        BOARD* probe = loadBoardHeadless( argv[2] );
-        int result = probe ? headlessOptimizeBoard( probe, argv[3], argc == 5 ? argv[4] : nullptr ) : 4;
-        std::fflush( nullptr );
-        std::_Exit( result );
-    }
-    if( ( argc == 5 || argc == 6 ) && std::strcmp( argv[1], "--pns-tune" ) == 0 )
-    {
-        wxSetAssertHandler( nullptr );
-        BOARD* probe = loadBoardHeadless( argv[2] );
-        int result = probe ? headlessTuneNet( probe, argv[3], argv[4], argc == 6 ? argv[5] : nullptr ) : 4;
-        std::fflush( nullptr );
-        std::_Exit( result );
     }
 
     if( argc >= 2 && std::strcmp( argv[1], "--drc" ) == 0 )
@@ -1657,7 +1598,6 @@ int pcbConvertMain( int argc, char** argv )
         wxDisableAsserts();
 
         bool        pdf = false;
-        bool        noDrawingSheet = false;
         const char* layersArg = nullptr;
         int         arg = 2;
 
@@ -1666,10 +1606,6 @@ int pcbConvertMain( int argc, char** argv )
             if( std::strcmp( argv[arg], "--pdf" ) == 0 )
             {
                 pdf = true;
-            }
-            else if( std::strcmp( argv[arg], "--no-drawing-sheet" ) == 0 )
-            {
-                noDrawingSheet = true;
             }
             else if( std::strcmp( argv[arg], "--layers" ) == 0 && arg + 1 < argc )
             {
@@ -1685,7 +1621,7 @@ int pcbConvertMain( int argc, char** argv )
 
         if( arg >= argc )
         {
-            std::fprintf( stderr, "usage: kicad_tools --plot-board [--pdf] [--no-drawing-sheet] [--layers <a,b,...>] "
+            std::fprintf( stderr, "usage: kicad_tools --plot-board [--pdf] [--layers <a,b,...>] "
                                   "<file.kicad_pcb> [<out>]\n" );
             return 2;
         }
@@ -1696,7 +1632,7 @@ int pcbConvertMain( int argc, char** argv )
 
         try
         {
-            rc = runPlotBoard( inPath, pdf, noDrawingSheet, layersArg, outPath );
+            rc = runPlotBoard( inPath, pdf, layersArg, outPath );
         }
         catch( const std::exception& e )
         {
@@ -1875,7 +1811,7 @@ int pcbConvertMain( int argc, char** argv )
     std::fprintf( stderr, "usage: kicad_tools --drc [--json] [--strict] <file.kicad_pcb> [<out>]\n"
                           "       kicad_tools --gerbers <file.kicad_pcb> [<outdir>] [options]\n"
                           "       kicad_tools --drill <file.kicad_pcb> [<outdir>] [options]\n"
-                          "       kicad_tools --plot-board [--pdf] [--no-drawing-sheet] [--layers <a,b,...>] <file.kicad_pcb> [<out>]\n"
+                          "       kicad_tools --plot-board [--pdf] [--layers <a,b,...>] <file.kicad_pcb> [<out>]\n"
                           "       kicad_tools --ipc356 <file.kicad_pcb> [<out.ipc>]\n"
                           "       kicad_tools --fab-components <file.kicad_pcb> [<out.json>]\n"
                           "       kicad_tools --fab-batch <file.kicad_pcb> <outdir> <kind>[,<kind>...] [options]\n"

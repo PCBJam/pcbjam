@@ -195,4 +195,3 @@ static bool WriteRoutingState( BOARD& aBoard, const char* aPath )
     output.close();
     return !output.fail();
 }
-
