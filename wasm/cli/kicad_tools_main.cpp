@@ -6,10 +6,10 @@
  * with KICAD_TOOLS_COMBINED, which strips their standalone main()s):
  *
  *   pcbnew side   (pcb_convert_main.cpp):
- *     kicad_tools --drc [--json] [--strict] [--refill-zones] <file.kicad_pcb> [<out>]
+ *     kicad_tools --drc [--json] [--strict] [--refill-zones [--filled-board <output.kicad_pcb>]] <file.kicad_pcb> [<out>]
  *     kicad_tools --gerbers <file.kicad_pcb> [<outdir>]
  *     kicad_tools --drill <file.kicad_pcb> [<outdir>]
- *     kicad_tools --plot-board [--pdf] [--layers <a,b,...>] <file.kicad_pcb> [<out>]
+ *     kicad_tools --plot-board [--pdf] [--no-drawing-sheet] [--layers <a,b,...>] <file.kicad_pcb> [<out>]
  *     kicad_tools --ipc356 <file.kicad_pcb> [<out.ipc>]
  *     kicad_tools --fab-components <file.kicad_pcb> [<out.json>]
  *     kicad_tools --fab-batch <file.kicad_pcb> <outdir> <kind>[,<kind>...]
@@ -62,10 +62,15 @@ int main( int argc, char** argv )
     int rc;
 
     if( argc >= 2
-        && ( std::strcmp( argv[1], "--drc" ) == 0 || std::strcmp( argv[1], "--gerbers" ) == 0
+        && ( std::strcmp( argv[1], "--drc" ) == 0 || std::strcmp( argv[1], "--probe-diff-pair" ) == 0
+             || std::strcmp( argv[1], "--pns-pair" ) == 0 || std::strcmp( argv[1], "--pns-route" ) == 0
+             || std::strcmp( argv[1], "--pns-drag" ) == 0
+             || std::strcmp( argv[1], "--pns-optimize" ) == 0 || std::strcmp( argv[1], "--pns-tune" ) == 0
+             || std::strcmp( argv[1], "--gerbers" ) == 0
              || std::strcmp( argv[1], "--drill" ) == 0
              || std::strcmp( argv[1], "--plot-board" ) == 0
              || std::strcmp( argv[1], "--ipc356" ) == 0
+             || std::strcmp( argv[1], "--place-footprints" ) == 0
              || std::strcmp( argv[1], "--fab-components" ) == 0
              || std::strcmp( argv[1], "--fab-batch" ) == 0
              || std::strcmp( argv[1], "--update-from-netlist" ) == 0 ) )
