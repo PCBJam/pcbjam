@@ -1473,7 +1473,9 @@ int pcbConvertMain( int argc, char** argv )
         bool refill = false;
         const char* filledBoard = nullptr;
         const char* routingState = nullptr;
-        const char* routingProgress = nullptr;
+        // Older builds ignore the runner's optional sidecar request and still run DRC.
+        // An explicit CLI path below takes precedence.
+        const char* routingProgress = std::getenv( "PCB_DRC_PROGRESS_PATH" );
         int  arg = 2;
 
         while( arg < argc && std::strncmp( argv[arg], "--", 2 ) == 0 )
